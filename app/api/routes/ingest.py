@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status
 from sqlalchemy.orm import Session
 
 from app.config import get_settings, Settings
-from app.core.chunker import chunk_text, extract_text_from_file
+from app.core.chunker import chunk_document, extract_text_from_file
 from app.core.embeddings import embed_batch
 from app.core.vector_store import (
     get_lancedb_table,
@@ -76,8 +76,10 @@ async def ingest_document(
     filename = file.filename or "unknown"
     logger.info(f"Ingest request received: {filename}")
 
-    if filename.endswith(".txt") or filename.endswith(".md"):
+    if filename.endswith(".txt"):
         file_type = "text"
+    elif filename.endswith(".md"):
+        file_type = "markdown"      # ← now treated separately
     elif filename.endswith(".pdf"):
         file_type = "pdf"
     else:
@@ -115,11 +117,14 @@ async def ingest_document(
 
     logger.info(f"Extracted {len(text):,} characters from {filename}")
 
-    # ── CHUNK TEXT ────────────────────────────────────────────────────────────
-    chunks = chunk_text(
+   
+    chunks = chunk_document(
         text,
+        file_type=file_type,
+        filename=filename,
         chunk_size=settings.chunk_size,
         chunk_overlap=settings.chunk_overlap,
+        strategy=settings.chunking_strategy,
     )
 
     if not chunks:

@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     # How many characters consecutive chunks share.
     # Overlap prevents answers being cut off at chunk boundaries.
     chunk_overlap: int = 50
+    chunking_strategy: str = "auto"
     # ── Groq API (replaces Ollama for cloud deployment) ───────────────────────────
     groq_api_key: str = ""
     groq_model: str = "llama3-8b-8192"      # same llama3 family, runs on Groq cloud
