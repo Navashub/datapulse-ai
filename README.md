@@ -1,31 +1,72 @@
 # DataPulse AI 
 
-A local document intelligence API built with FastAPI, PostgreSQL, LanceDB, and Ollama.
+An AI-powered document intelligence API. Upload any document, ask questions in plain English, get answers grounded in your actual content - with source citations.
 
-Upload `.txt`, `.md`, or `.pdf` documents, ingest them into a vector store, and ask questions with grounded answers and source chunks.
+**Live demo:** https://datapulse-ai-zsv7.onrender.com/docs
 
 ---
 
 ## What This Project Does
 
-- Ingests plain text and PDF documents
-- Extracts and chunks document text
-- Converts chunks into embeddings via Ollama
-- Stores vectors in a local LanceDB store
-- Persists metadata and query history in PostgreSQL
-- Answers questions with a Retrieval-Augmented Generation (RAG) pipeline
-- Returns answer text plus source chunks for transparency
+- Ingests `.txt`, `.md`, and `.pdf` documents
+- Extracts and splits text into overlapping chunks
+- Converts chunks into embeddings using FastEmbed (BAAI/bge-small-en-v1.5)
+- Stores vectors in a local LanceDB vector store
+- Persists document metadata and query history in PostgreSQL
+- Answers questions using a RAG (Retrieval-Augmented Generation) pipeline powered by Groq
+- Returns the answer plus the exact source chunks used - no black-box responses
+
+---
+
+## Architecture
+
+```
+User Question
+     │
+     ▼
+ FastAPI Route ──► embed question (FastEmbed)
+                        │
+                        ▼
+                  LanceDB search ──► top-K relevant chunks
+                        │
+                        ▼
+                  Build prompt (question + chunks)
+                        │
+                        ▼
+                  Groq LLM (llama3-8b-8192) ──► answer
+                        │
+                        ▼
+                 Log to PostgreSQL
+                        │
+                        ▼
+              Return answer + sources
+```
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|---|---|
+| API framework | FastAPI |
+| Embeddings | FastEmbed - `BAAI/bge-small-en-v1.5` (384 dims, ONNX runtime) |
+| LLM / Generation | Groq API - `llama3-8b-8192` |
+| Vector database | LanceDB (local file-based, no C++ required) |
+| Relational database | PostgreSQL via NeonDB |
+| ORM + migrations | SQLAlchemy + Alembic |
+| PDF parsing | pypdf |
+| Deployment | Render (backend) |
 
 ---
 
 ## Prerequisites
 
-Install the following before running the project:
-
 - Python 3.11+
-- PostgreSQL 14+ (or NeonDB)
-- Ollama
+- PostgreSQL 14+ **or** a free [NeonDB](https://neon.tech) account
+- A free [Groq API key](https://console.groq.com)
 - Git
+
+> No Ollama required. All AI models run via Groq's cloud API or locally via FastEmbed's ONNX runtime.
 
 ---
 
@@ -34,7 +75,7 @@ Install the following before running the project:
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/your-username/datapulse-ai.git
+git clone https://github.com/Navashub/datapulse-ai.git
 cd datapulse-ai
 ```
 
@@ -46,39 +87,24 @@ python -m venv venv
 # macOS / Linux
 source venv/bin/activate
 
-# Windows PowerShell
-venv\Scripts\Activate.ps1
+# Windows (Git Bash)
+source venv/Scripts/activate
 
-# Windows CMD
+# Windows (CMD)
 venv\Scripts\activate
 ```
 
-### 3. Install Python dependencies
+### 3. Install dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 4. Start Ollama and pull models
+### 4. Get a Groq API key
 
-Run Ollama in a separate terminal:
-
-```bash
-ollama serve
-```
-
-Then pull the required models:
-
-```bash
-ollama pull llama3.2
-ollama pull nomic-embed-text
-```
-
-Verify the models:
-
-```bash
-ollama list
-```
+1. Go to [https://console.groq.com](https://console.groq.com) and sign up (free)
+2. Click **API Keys → Create API Key**
+3. Copy the key - you'll need it in the next step
 
 ### 5. Configure environment variables
 
@@ -86,37 +112,31 @@ ollama list
 cp .env.example .env
 ```
 
-Edit `.env` and set your `DATABASE_URL`.
-
-Example local PostgreSQL:
+Open `.env` and fill in your values:
 
 ```bash
-DATABASE_URL=postgresql://postgres:yourpassword@localhost:5432/datapulse_db
-```
-
-Example NeonDB:
-
-```bash
+# Required
 DATABASE_URL=postgresql://user:password@ep-xxxx.aws.neon.tech/neondb?sslmode=require
+GROQ_API_KEY=your_groq_api_key_here
+
+# Optional - defaults work for local development
+GROQ_MODEL=llama3-8b-8192
+CHROMA_PERSIST_DIRECTORY=./lancedb_data
+CHROMA_COLLECTION_NAME=datapulse_documents
+RAG_TOP_K=4
+CHUNK_SIZE=500
+CHUNK_OVERLAP=50
 ```
 
-Other environment variables can remain at their defaults for local development.
-
-### 6. Create the PostgreSQL database (local only)
+### 6. Create the database (local PostgreSQL only)
 
 ```bash
 psql -U postgres -c "CREATE DATABASE datapulse_db;"
 ```
 
-If you use NeonDB or another hosted database, skip this step.
+Skip this step if you are using NeonDB - your database already exists.
 
 ### 7. Run database migrations
-
-```bash
-alembic upgrade head
-```
-
-If `alembic` is not available:
 
 ```bash
 python -m alembic upgrade head
@@ -125,13 +145,20 @@ python -m alembic upgrade head
 ### 8. Start the API server
 
 ```bash
-uvicorn app.main:app --reload
+python -m uvicorn app.main:app --reload
 ```
 
-Open the API docs at:
+Open the interactive docs at: **http://localhost:8000/docs**
 
-```text
-http://localhost:8000/docs
+You should see:
+```
+============================================================
+  DataPulse AI v1.0.0
+  Groq model    : llama3-8b-8192
+  Embed model   : BAAI/bge-small-en-v1.5
+  LanceDB path  : ./lancedb_data
+============================================================
+DataPulse AI is ready. Visit http://localhost:8000/docs
 ```
 
 ---
@@ -144,163 +171,12 @@ http://localhost:8000/docs
 | `/api/v1/ingest` | POST | Upload and ingest a document |
 | `/api/v1/query` | POST | Ask a question against ingested documents |
 | `/api/v1/documents` | GET | List all ingested documents |
-| `/api/v1/documents/{document_id}` | GET | Get document metadata |
+| `/api/v1/documents/{document_id}` | GET | Get a single document's metadata |
 | `/api/v1/documents/{document_id}` | DELETE | Delete a document and its vectors |
 
 ---
 
 ## Usage Examples
-
-### Ingest a document
-
-```bash
-curl -X POST http://localhost:8000/api/v1/ingest \
-  -F "file=@your_document.txt"
-```
-
-### Ask a question
-
-```bash
-curl -X POST http://localhost:8000/api/v1/query \
-  -H "Content-Type: application/json" \
-  -d '{"question": "What is the main topic of this document?"}'
-```
-
-### List ingested documents
-
-```bash
-curl http://localhost:8000/api/v1/documents
-```
-
-### Query a specific document
-
-```bash
-curl -X POST http://localhost:8000/api/v1/query \
-  -H "Content-Type: application/json" \
-  -d '{"question": "What does this document say about data privacy?", "document_id": "<DOCUMENT_ID>"}'
-```
-
----
-
-## Project Structure
-
-```
-datapulse-ai/
-├── alembic/                 # Database migration config and versions
-├── app/
-│   ├── api/routes/          # FastAPI route handlers
-│   ├── config.py            # Environment-driven settings
-│   ├── core/                # RAG pipeline, chunking, embeddings, store
-│   ├── db/                  # SQLAlchemy models and CRUD
-│   ├── main.py              # FastAPI application entrypoint
-│   └── schemas/schemas.py   # Request/response models
-├── tests/                   # Pytest test suite
-├── .env.example             # Example environment file
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Architecture Overview
-
-This app uses a Retrieval-Augmented Generation flow:
-
-1. Ingested documents are converted to plain text.
-2. Text is split into overlapping chunks.
-3. Chunks are embedded using Ollama.
-4. Embeddings are stored in a local LanceDB vector store.
-5. Queries are embedded and matched against stored chunks.
-6. The best chunks are included in a prompt to Ollama.
-7. Ollama returns an answer grounded in the retrieved content.
-
-This makes responses more reliable because the model is forced to use document content.
-
----
-
-## Environment Variables
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `DATABASE_URL` | ✅ | — | PostgreSQL connection string |
-| `OLLAMA_BASE_URL` | ❌ | `http://localhost:11434` | Ollama server URL |
-| `OLLAMA_CHAT_MODEL` | ❌ | `llama3.2` | Model for answer generation |
-| `OLLAMA_EMBEDDING_MODEL` | ❌ | `nomic-embed-text` | Model for embeddings |
-| `CHROMA_PERSIST_DIRECTORY` | ❌ | `./chroma_db` | Local vector store directory |
-| `CHROMA_COLLECTION_NAME` | ❌ | `datapulse_documents` | Vector collection name |
-| `RAG_TOP_K` | ❌ | `4` | Chunks retrieved per query |
-| `CHUNK_SIZE` | ❌ | `500` | Characters per chunk |
-| `CHUNK_OVERLAP` | ❌ | `50` | Overlap between chunks |
-| `DEBUG` | ❌ | `false` | Enable debug logging |
-
----
-
-## Troubleshooting
-
-### Ollama connection problems
-
-- Verify Ollama is running:
-  ```bash
-  ollama serve
-  ```
-- Confirm required models are pulled:
-  ```bash
-  ollama list
-  ```
-- If a model is missing:
-  ```bash
-  ollama pull llama3.2
-  ollama pull nomic-embed-text
-  ```
-
-### PostgreSQL connection errors
-
-- Ensure `DATABASE_URL` is correct.
-- For NeonDB, include `?sslmode=require`.
-- For local Postgres, confirm the database exists and credentials are valid.
-
-### Port 8000 already in use
-
-```bash
-uvicorn app.main:app --reload --port 8001
-```
-
-### Alembic command not found
-
-```bash
-python -m alembic upgrade head
-```
-
----
-
-## Run Tests
-
-```bash
-pytest tests/ -v
-```
-
-The test suite verifies API routes, validation, and basic behavior. Many external dependencies are mocked so the tests should run without Ollama or PostgreSQL.
-
-You should see:
-============================================================
-
-DataPulse AI v1.0.0
-
-Ollama URL    : http://localhost:11434
-
-Chat model    : llama3.2
-
-Embed model   : nomic-embed-text
-
-ChromaDB path : ./chroma_db
-DataPulse AI is ready. Visit http://localhost:8000/docs
-
-Open your browser at **http://localhost:8000/docs** to see the
-interactive Swagger UI.
-
----
-
-## Using the API
 
 ### Ingest a document
 
@@ -317,7 +193,7 @@ Response:
   "file_type": "text",
   "char_count": 4821,
   "chunk_count": 12,
-  "message": "Successfully ingested 'your_document.txt' — 12 chunks ready for querying."
+  "message": "Successfully ingested 'your_document.txt' - 12 chunks ready for querying."
 }
 ```
 
@@ -344,12 +220,20 @@ Response:
     }
   ],
   "chunks_retrieved": 4,
-  "response_time_seconds": 3.241,
-  "model_used": "llama3.2"
+  "response_time_seconds": 2.1,
+  "model_used": "llama3-8b-8192"
 }
 ```
 
-### List ingested documents
+### Query a specific document
+
+```bash
+curl -X POST http://localhost:8000/api/v1/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What does this say about data privacy?", "document_id": "<DOCUMENT_ID>"}'
+```
+
+### List all documents
 
 ```bash
 curl http://localhost:8000/api/v1/documents
@@ -357,150 +241,124 @@ curl http://localhost:8000/api/v1/documents
 
 ---
 
+## Project Structure
+
+```
+datapulse-ai/
+├── app/
+│   ├── main.py              # FastAPI app factory, middleware, lifecycle
+│   ├── config.py            # All config via environment variables (pydantic-settings)
+│   ├── api/routes/
+│   │   ├── health.py        # GET  /api/v1/health
+│   │   ├── ingest.py        # POST /api/v1/ingest
+│   │   ├── query.py         # POST /api/v1/query
+│   │   └── documents.py     # GET / DELETE /api/v1/documents
+│   ├── core/
+│   │   ├── chunker.py       # Text splitting + PDF extraction
+│   │   ├── embeddings.py    # FastEmbed embedding calls
+│   │   ├── vector_store.py  # LanceDB interface (store, search, delete)
+│   │   └── rag_pipeline.py  # Full RAG flow - retrieve → augment → generate
+│   ├── db/
+│   │   ├── database.py      # SQLAlchemy engine + session factory
+│   │   ├── models.py        # Document + QueryHistory ORM models
+│   │   └── crud.py          # All database read/write operations
+│   └── schemas/
+│       └── schemas.py       # Pydantic request/response schemas
+├── tests/
+│   └── test_api.py          # 18 pytest tests
+├── alembic/                 # Database migrations
+├── .env.example             # Config template - copy to .env
+├── render.yaml              # Render deployment config
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## How RAG Works
+
+**The problem:** An LLM only knows what it was trained on. It cannot answer questions about your specific documents.
+
+**The solution - three steps:**
+
+```
+1. RETRIEVE  Your question is converted to a vector (embedding).
+             LanceDB finds the chunks most similar in meaning
+             to your question from your ingested documents.
+
+2. AUGMENT   Those chunks are injected into the prompt:
+             "Answer this using ONLY this information: ..."
+
+3. GENERATE  The Groq LLM reads the context and writes the answer.
+             It is reading - not searching - what we give it.
+```
+
+**Analogy:** Open-book exam. We find the right pages (retrieval). The LLM reads those pages and writes the answer (generation).
+
+
 ## Run Tests
 
 ```bash
-pytest tests/ -v
+python -m pytest tests/ -v
 ```
 
-Expected: 18 tests, all passing.
-
----
-
-## Project Structure
-datapulse-ai/
-
-├── app/
-
-│   ├── main.py              # FastAPI app, router registration, logging
-
-│   ├── config.py            # All config via environment variables
-
-│   ├── api/routes/
-
-│   │   ├── health.py        # GET  /api/v1/health
-
-│   │   ├── ingest.py        # POST /api/v1/ingest
-
-│   │   ├── query.py         # POST /api/v1/query
-
-│   │   └── documents.py     # GET  /api/v1/documents
-
-│   ├── core/
-
-│   │   ├── chunker.py       # Text splitting + PDF extraction
-
-│   │   ├── embeddings.py    # Ollama embedding calls
-
-│   │   ├── vector_store.py  # ChromaDB interface
-
-│   │   └── rag_pipeline.py  # The full RAG flow
-
-│   ├── db/
-
-│   │   ├── database.py      # Engine, session, get_db()
-
-│   │   ├── models.py        # Document + QueryHistory ORM models
-
-│   │   └── crud.py          # All database operations
-
-│   └── schemas/
-
-│       └── schemas.py       # Pydantic request/response models
-
-├── tests/
-
-│   └── test_api.py          # 18 pytest tests
-
-├── alembic/                 # Database migrations
-
-├── .env.example             # Config template
-
-├── requirements.txt
-
-└── README.md
-
----
-
-## How RAG Works (for students)
-
-**The problem:** An LLM only knows what it was trained on.
-It cannot answer questions about your specific documents.
-
-**The solution — three steps:**
-
-RETRIEVE  Your question is converted to a vector (embedding).
-
-ChromaDB finds the chunks from your documents that are
-
-most similar in meaning to your question.
-AUGMENT   Those chunks are injected into the prompt as context:
-
-"Answer this question using ONLY this information: ..."
-GENERATE  The LLM reads the context and writes an answer.
-
-It's not searching — it's reading what we give it.
-
-
-**Analogy:** Open-book exam. We find the right pages (retrieval).
-The LLM reads those pages and writes the answer (generation).
+Expected: 18 tests, all passing. External dependencies (Groq, LanceDB, PostgreSQL) are mocked so tests run without any live services.
 
 ---
 
 ## Troubleshooting
 
-### `chromadb` fails to install on Windows
+### `Could not connect to Groq`
+- Check your `GROQ_API_KEY` in `.env`
+- Verify it is valid at [https://console.groq.com](https://console.groq.com)
 
-```bash
-# Option 1 — use a pre-built version
-pip install chromadb==0.4.24 --only-binary=:all:
-
-# Option 2 — install C++ Build Tools
-# Download from: https://visualstudio.microsoft.com/visual-cpp-build-tools/
-# Select "Desktop development with C++" then retry
-```
+### NeonDB connection timeout
+- Make sure `DATABASE_URL` ends with `?sslmode=require`
+- NeonDB requires SSL and will silently timeout without it
 
 ### `alembic: command not found`
-
 ```bash
-# Use python -m prefix on Windows
 python -m alembic upgrade head
 ```
 
-### `Could not connect to Ollama`
-
+### Port 8000 already in use
 ```bash
-# Make sure Ollama is running in a separate terminal
-ollama serve
-
-# Check models are pulled
-ollama list
+python -m uvicorn app.main:app --reload --port 8001
 ```
 
-### NeonDB connection timeout
-
-Make sure your `DATABASE_URL` ends with `?sslmode=require`.
-NeonDB requires SSL and will silently timeout without it.
-
-### Port 8000 already in use
-
+### Windows - packages fail to install
 ```bash
-uvicorn app.main:app --reload --port 8001
+# Install in stages to isolate failures
+pip install fastapi uvicorn[standard] pydantic pydantic-settings python-multipart
+pip install sqlalchemy alembic psycopg2-binary
+pip install python-dotenv httpx==0.27.0 pypdf groq
+pip install fastembed lancedb pyarrow
+pip install pytest pytest-asyncio
 ```
 
 ---
 
-## Environment Variables Reference
+## Deployment
 
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `DATABASE_URL` | ✅ | — | PostgreSQL connection string |
-| `OLLAMA_BASE_URL` | ❌ | `http://localhost:11434` | Ollama server URL |
-| `OLLAMA_CHAT_MODEL` | ❌ | `llama3.2` | Model for answer generation |
-| `OLLAMA_EMBEDDING_MODEL` | ❌ | `nomic-embed-text` | Model for embeddings |
-| `CHROMA_PERSIST_DIRECTORY` | ❌ | `./chroma_db` | ChromaDB storage path |
-| `CHROMA_COLLECTION_NAME` | ❌ | `datapulse_documents` | ChromaDB collection name |
-| `RAG_TOP_K` | ❌ | `4` | Chunks retrieved per query |
-| `CHUNK_SIZE` | ❌ | `500` | Max characters per chunk |
-| `CHUNK_OVERLAP` | ❌ | `50` | Overlap between chunks |
-| `DEBUG` | ❌ | `false` | Enables SQL query logging |
+This project is configured for one-click deployment on [Render](https://render.com).
+
+See `render.yaml` for the full configuration. Set these environment variables in your Render dashboard before deploying:
+
+- `DATABASE_URL` - your NeonDB connection string
+- `GROQ_API_KEY` - your Groq API key
+
+Everything else uses the defaults in `render.yaml`.
+
+---
+
+## Roadmap
+
+| Version | Planned |
+|---|---|
+| `v0.1.0` | Initial release - working RAG API, deployed on Render |
+| `v0.2.0` | Reranking step after retrieval |
+| `v0.3.0` | Async ingestion with background task queue |
+| `v0.4.0` | Query history endpoint + basic analytics |
+| `v0.5.0` | Streaming LLM responses |
+| `v0.6.0` | LangGraph adaptive retrieval (Self-RAG / CRAG pattern) |
+| `v1.0.0` | Evaluation harness (RAGAS), full test coverage, stable API |
