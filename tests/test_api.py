@@ -408,6 +408,84 @@ class TestQueryValidation:
         assert response.status_code == 422
 
 
+def _sse_events(body: str) -> list[dict]:
+    import json
+    return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
+
+
+def _groq_stream(tokens):
+    """A fake Groq streaming response: an iterable of delta chunks."""
+    chunks = []
+    for tok in tokens:
+        chunk = MagicMock()
+        chunk.choices = [MagicMock()]
+        chunk.choices[0].delta.content = tok
+        chunks.append(chunk)
+    return chunks
+
+
+RETRIEVED = [{
+    "chunk_index": 0, "text": "Falcon launches on 14 March.",
+    "document_id": "doc-1", "filename": "falcon.md", "distance": 0.2,
+}]
+
+
+class TestQueryStream:
+    """POST /query/stream sends Server-Sent Events: sources, tokens, then done."""
+
+    def test_streams_sources_tokens_and_final_event(self):
+        groq = MagicMock()
+        groq.chat.completions.create.return_value = _groq_stream(["Falcon ", "launches ", None, "on 14 March [1]."])
+        with patch("app.api.routes.query.retrieve_context", return_value=RETRIEVED), \
+             patch("app.core.rag_pipeline._groq_client", return_value=groq), \
+             patch("app.core.rag_pipeline.SessionLocal"), \
+             patch("app.core.rag_pipeline.crud.create_query_history") as log:
+            response = client.post("/api/v1/query/stream", json={"question": "When does Falcon launch?"})
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        events = _sse_events(response.text)
+        assert events[0]["done"] is False
+        assert events[0]["sources"][0]["filename"] == "falcon.md"
+        assert events[0]["sources"][0]["score"] == 0.8
+        assert [e["token"] for e in events[1:-1]] == ["Falcon ", "launches ", "on 14 March [1]."]
+        assert events[-1]["done"] is True
+        assert events[-1]["answer"] == "Falcon launches on 14 March [1]."
+        assert groq.chat.completions.create.call_args.kwargs["stream"] is True
+        assert log.call_args.kwargs["answer"] == "Falcon launches on 14 March [1]."
+
+    def test_nothing_found_is_a_plain_404(self):
+        with patch("app.api.routes.query.retrieve_context", side_effect=ValueError("No relevant content found.")):
+            response = client.post("/api/v1/query/stream", json={"question": "Anything?"})
+        assert response.status_code == 404
+        assert "No relevant content" in response.json()["detail"]
+
+    def test_llm_failure_becomes_an_error_event(self):
+        groq = MagicMock()
+        groq.chat.completions.create.side_effect = RuntimeError("secret upstream detail")
+        with patch("app.api.routes.query.retrieve_context", return_value=RETRIEVED), \
+             patch("app.core.rag_pipeline._groq_client", return_value=groq):
+            response = client.post("/api/v1/query/stream", json={"question": "When does Falcon launch?"})
+        events = _sse_events(response.text)
+        assert events[-1]["done"] is True
+        assert "error" in events[-1]
+        assert "secret" not in response.text
+
+    def test_logging_failure_does_not_break_the_answer(self):
+        groq = MagicMock()
+        groq.chat.completions.create.return_value = _groq_stream(["Hi."])
+        with patch("app.api.routes.query.retrieve_context", return_value=RETRIEVED), \
+             patch("app.core.rag_pipeline._groq_client", return_value=groq), \
+             patch("app.core.rag_pipeline.SessionLocal", side_effect=RuntimeError("db down")):
+            response = client.post("/api/v1/query/stream", json={"question": "Say hi"})
+        events = _sse_events(response.text)
+        assert events[-1]["done"] is True and events[-1]["answer"] == "Hi."
+
+    def test_validation_still_applies(self):
+        response = client.post("/api/v1/query/stream", json={"question": ""})
+        assert response.status_code == 422
+
+
 class TestQueryScope:
     """QueryRequest.scope() merges the legacy and list forms of the filter."""
 

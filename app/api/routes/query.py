@@ -10,11 +10,13 @@ a cited, document-grounded answer back in seconds.
 """
 
 import logging
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.core.rag_pipeline import run_rag_pipeline
+from app.core.rag_pipeline import retrieve_context, run_rag_pipeline, stream_rag_pipeline
 from app.db.database import get_db
 from app.schemas.schemas import QueryRequest, QueryResponse
 
@@ -99,3 +101,62 @@ async def query_documents(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"An unexpected error occurred: {e}",
         )
+
+
+@router.post(
+    "/query/stream",
+    summary="Query your documents (streamed)",
+    description=(
+        "Same as POST /query, but the answer is streamed token by token as "
+        "Server-Sent Events (`text/event-stream`). The first event carries "
+        "the sources, then one event per token, then a final event with "
+        "`done: true` and the query metadata."
+    ),
+    responses={200: {"content": {"text/event-stream": {}}}},
+)
+def query_documents_stream(
+    request: QueryRequest,
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """
+    Stream a RAG answer as Server-Sent Events.
+
+    Retrieval runs before the stream opens, so "nothing found" is still a
+    plain 404 the client can handle like the non-streaming route. Once
+    streaming has started the status code is already sent, so a failure
+    from the LLM arrives as an `{"error": ..., "done": true}` event.
+
+    This is a sync route on purpose: embedding and the pgvector search are
+    blocking calls, and FastAPI runs sync routes (and the sync generator
+    behind StreamingResponse) in its threadpool, keeping the event loop free.
+    """
+    logger.info(
+        f"Stream query received: '{request.question[:60]}' "
+        f"| scope={request.scope() or 'all'} | top_k={request.top_k}"
+    )
+    start_time = time.perf_counter()
+
+    try:
+        retrieved_chunks = retrieve_context(
+            request.question, db, request.scope(), request.top_k
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Exception as e:
+        logger.error(f"Retrieval failed: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Retrieval failed unexpectedly. Please try again.",
+        )
+
+    return StreamingResponse(
+        stream_rag_pipeline(
+            request.question, retrieved_chunks, request.scope(), start_time
+        ),
+        media_type="text/event-stream",
+        headers={
+            # Stop proxies from caching or buffering the stream
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

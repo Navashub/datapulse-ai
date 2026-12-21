@@ -170,6 +170,7 @@ DataPulse AI is ready. API docs at /docs
 | `/api/v1/ingest` | POST | Upload a document; returns `202` with a background job |
 | `/api/v1/ingest/{job_id}` | GET | Poll an upload's status and progress |
 | `/api/v1/query` | POST | Ask a question against ingested documents |
+| `/api/v1/query/stream` | POST | Same question, answer streamed token by token (Server-Sent Events) |
 | `/api/v1/documents` | GET | List all ingested documents |
 | `/api/v1/documents/{document_id}` | GET | Get a single document's metadata |
 | `/api/v1/documents/{document_id}` | DELETE | Delete a document and its vectors |
@@ -250,6 +251,26 @@ curl -X POST http://localhost:8000/api/v1/query \
 
 Each source in the response includes a `score`, the cosine similarity between the question and that chunk (1 = identical meaning). The single-document form `"document_id": "<ID>"` still works.
 
+### Stream the answer
+
+`POST /api/v1/query/stream` takes the same body and returns `text/event-stream`. The first event carries the sources, then one event per token, then a final event with the metadata:
+
+```bash
+curl -N -X POST http://localhost:8000/api/v1/query/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What is the leave policy?"}'
+```
+
+```
+data: {"sources": [...], "done": false}
+data: {"token": "Employees", "done": false}
+data: {"token": " get", "done": false}
+...
+data: {"done": true, "query_id": "...", "answer": "...", "response_time_seconds": 0.9, "model_used": "openai/gpt-oss-120b"}
+```
+
+If nothing relevant is found you get a normal `404` before the stream opens. If the model fails part-way, the last event is `{"error": "...", "done": true}`.
+
 ### List all documents
 
 ```bash
@@ -268,7 +289,7 @@ datapulse-ai/
 │   ├── api/routes/
 │   │   ├── health.py        # GET  /api/v1/health
 │   │   ├── ingest.py        # POST /api/v1/ingest
-│   │   ├── query.py         # POST /api/v1/query
+│   │   ├── query.py         # POST /api/v1/query and /query/stream
 │   │   └── documents.py     # GET / DELETE /api/v1/documents
 │   ├── core/
 │   │   ├── chunker.py       # Text splitting + PDF extraction
@@ -283,7 +304,7 @@ datapulse-ai/
 │   └── schemas/
 │       └── schemas.py       # Pydantic request/response schemas
 ├── tests/
-│   └── test_api.py          # 41 pytest tests
+│   └── test_api.py          # 46 pytest tests
 ├── alembic/                 # Database migrations
 ├── .env.example             # Config template - copy to .env
 ├── requirements.txt         # Runtime deps (used by FastAPI Cloud)
@@ -321,7 +342,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Expected: 41 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
+Expected: 46 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
 
 ---
 
@@ -379,8 +400,8 @@ The frontend is a static page on Netlify at https://datapulse-ui.netlify.app ([s
 | `v0.1.0` | Initial release - working RAG API |
 | `v0.1.1` | pgvector vector store, document-aware chunking, FastAPI Cloud deployment |
 | `v0.2.0` | Reranking step after retrieval |
-| `v0.3.0` | Async ingestion with background task queue |
+| `v0.3.0` | Async ingestion with background task queue ✅ |
 | `v0.4.0` | Query history endpoint + basic analytics |
-| `v0.5.0` | Streaming LLM responses |
+| `v0.5.0` | Streaming LLM responses ✅ |
 | `v0.6.0` | LangGraph adaptive retrieval (Self-RAG / CRAG pattern) |
 | `v1.0.0` | Evaluation harness (RAGAS), full test coverage, stable API |
