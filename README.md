@@ -124,6 +124,8 @@ GROQ_MODEL=openai/gpt-oss-120b
 RAG_TOP_K=4
 ENABLE_RERANKING=true
 RERANK_TOP_N=12
+ENABLE_HYBRID_SEARCH=true
+KEYWORD_TOP_N=6
 CHUNK_SIZE=500
 CHUNK_OVERLAP=50
 ```
@@ -334,7 +336,7 @@ datapulse-ai/
 │   ├── core/
 │   │   ├── chunker.py       # Text splitting + PDF extraction
 │   │   ├── embeddings.py    # FastEmbed embedding calls
-│   │   ├── vector_store.py  # pgvector store + similarity search
+│   │   ├── vector_store.py  # pgvector + full-text search, rank fusion
 │   │   ├── reranker.py      # Cross-encoder reranking of retrieved chunks
 │   │   ├── ingestion.py     # Background upload jobs (extract → chunk → embed → store)
 │   │   └── rag_pipeline.py  # Full RAG flow - retrieve → rerank → augment → generate
@@ -345,7 +347,7 @@ datapulse-ai/
 │   └── schemas/
 │       └── schemas.py       # Pydantic request/response schemas
 ├── tests/
-│   └── test_api.py          # 66 pytest tests
+│   └── test_api.py          # 72 pytest tests
 ├── alembic/                 # Database migrations
 ├── .env.example             # Config template - copy to .env
 ├── requirements.txt         # Runtime deps (used by FastAPI Cloud)
@@ -362,12 +364,15 @@ datapulse-ai/
 **The solution - three steps:**
 
 ```
-1. RETRIEVE  Your question is converted to a vector (embedding).
-             pgvector finds the 12 chunks most similar in meaning
-             to your question from your ingested documents.
+1. RETRIEVE  Hybrid search, two ways at once:
+             - pgvector finds the 12 chunks closest in MEANING
+               (your question as an embedding vs. each chunk's)
+             - Postgres full-text search finds the 6 best matches
+               on the WORDS themselves
+             The two lists are merged with Reciprocal Rank Fusion.
 
    RERANK    A cross-encoder reads the question together with each
-             of those 12 chunks and scores how well it answers it.
+             of those candidates and scores how well it answers it.
              The best 4 go forward.
 
 2. AUGMENT   Those chunks are injected into the prompt:
@@ -378,6 +383,12 @@ datapulse-ai/
 ```
 
 **Analogy:** Open-book exam. We find the right pages (retrieval). The LLM reads those pages and writes the answer (generation).
+
+### Why hybrid search?
+
+Vector search matches meaning, which handles paraphrases well, but it can miss exact terms. Ask *"How much annual leave do employees get?"* across a library holding a 276-chunk legal PDF and a short company handbook, and the 12 nearest vectors are all legal clauses about directors and "annual general meetings". The handbook's `Annual leave: 21 working days per year` never reaches the shortlist, and the answer was "I could not find a clear answer". Full-text search finds that chunk from the words alone. With both lists fused, the reranker can pick it, and the answer becomes "21 working days per year [1]".
+
+Fusion uses Reciprocal Rank Fusion (`score = Σ 1/(60 + rank)`). It looks only at positions, because cosine distances and full-text ranks are on unrelated scales. A GIN index on `to_tsvector('english', text)` keeps keyword search fast as the library grows. Only letters and digits from the question reach the `tsquery`, so user input can't inject query operators.
 
 ### Why rerank?
 
@@ -403,7 +414,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Expected: 66 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
+Expected: 72 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
 
 ---
 

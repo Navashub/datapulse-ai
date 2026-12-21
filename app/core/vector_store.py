@@ -21,8 +21,9 @@ HOW IT FITS IN THE RAG PIPELINE:
 """
 
 import logging
+import re
 
-from sqlalchemy import select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.orm import Session
 
 from app.db.models import DocumentChunk
@@ -130,3 +131,110 @@ def search_similar_chunks(
         f"(top_k={top_k}, scoped_to={len(document_ids) if document_ids else 'all'} docs)"
     )
     return chunks_out
+
+
+# ── Keyword search (the "hybrid" half) ────────────────────────────────────────
+#
+# WHY BOTH?
+#   Vector search matches meaning, which is great for paraphrases but weak on
+#   exact terms. Ask "How much annual leave do employees get?" against a
+#   library holding a 276-chunk legal PDF and one short handbook, and the
+#   twelve nearest vectors are all legal clauses about directors and
+#   "annual general meetings": the handbook's "Annual leave: 21 days" line
+#   never makes the shortlist. Postgres full-text search finds it on the
+#   words alone. Running both and fusing the lists recovers what either
+#   one misses; the reranker then picks the best of the combined set.
+
+# Must match the expression of the GIN index (migration e5b1c9d3f7a4)
+# exactly, or Postgres can't use the index.
+_FTS_CONFIG = literal_column("'english'::regconfig")
+_MAX_QUERY_TERMS = 32
+
+
+def keyword_tsquery(question: str) -> str | None:
+    """
+    Turn a question into an OR tsquery: "annual | leave | employees ...".
+
+    Only letters and digits survive, so user input can never inject
+    tsquery operators. Stop words ("how", "the") are dropped by Postgres.
+    OR (not AND) because a chunk rarely contains every word of a question;
+    ts_rank_cd still ranks chunks matching more of the words higher.
+    """
+    words = dict.fromkeys(w for w in re.findall(r"[a-z0-9]+", question.lower()) if len(w) > 1)
+    terms = list(words)[:_MAX_QUERY_TERMS]
+    return " | ".join(terms) if terms else None
+
+
+def search_keyword_chunks(
+    db: Session,
+    *,
+    question: str,
+    query_embedding: list[float],
+    top_k: int = 6,
+    document_ids: list[str] | None = None,
+) -> list[dict]:
+    """
+    Full-text search over chunk text, best matches first.
+
+    Returns the same dict shape as search_similar_chunks (including the
+    cosine distance, so the source still shows its similarity score).
+    """
+    tsquery = keyword_tsquery(question)
+    if tsquery is None:
+        return []
+
+    document = func.to_tsvector(_FTS_CONFIG, DocumentChunk.text)
+    query = func.to_tsquery(_FTS_CONFIG, tsquery)
+    # Normalisation 32 scales the rank into 0-1 (rank / (rank + 1))
+    rank = func.ts_rank_cd(document, query, 32).label("rank")
+    distance = DocumentChunk.embedding.cosine_distance(query_embedding).label("distance")
+
+    stmt = (
+        select(
+            DocumentChunk.text,
+            DocumentChunk.document_id,
+            DocumentChunk.filename,
+            DocumentChunk.chunk_index,
+            distance,
+            rank,
+        )
+        .where(document.op("@@")(query))
+    )
+    if document_ids:
+        stmt = stmt.where(DocumentChunk.document_id.in_(document_ids))
+    stmt = stmt.order_by(rank.desc()).limit(top_k)
+
+    chunks_out = [
+        {
+            "text":        row.text,
+            "document_id": row.document_id,
+            "filename":    row.filename,
+            "chunk_index": row.chunk_index,
+            "distance":    round(float(row.distance), 4),
+        }
+        for row in db.execute(stmt)
+    ]
+    logger.info(f"Keyword search returned {len(chunks_out)} chunks for '{tsquery[:60]}'")
+    return chunks_out
+
+
+def fuse_rankings(*rankings: list[dict], k: int = 60) -> list[dict]:
+    """
+    Merge ranked lists with Reciprocal Rank Fusion (RRF).
+
+    Each chunk scores sum(1 / (k + rank)) over the lists it appears in, so a
+    chunk near the top of either list does well and one found by both does
+    best. RRF only uses positions, which matters here: cosine distances and
+    full-text ranks are on unrelated scales and can't be compared directly.
+    k=60 is the value from the original RRF paper (Cormack et al., 2009).
+    """
+    scores: dict[tuple[str, int], float] = {}
+    chunks: dict[tuple[str, int], dict] = {}
+    for ranking in rankings:
+        for position, chunk in enumerate(ranking, start=1):
+            key = (chunk["document_id"], chunk["chunk_index"])
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + position)
+            chunks.setdefault(key, chunk)
+    order = sorted(scores, key=lambda key: scores[key], reverse=True)
+    return [chunks[key] for key in order]
+

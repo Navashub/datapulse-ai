@@ -529,6 +529,7 @@ class TestReranking:
         from app.core import rag_pipeline
         with patch.object(rag_pipeline, "embed_query", return_value=[0.0] * 384), \
              patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)) as search, \
+             patch.object(rag_pipeline, "search_keyword_chunks", return_value=[]), \
              patch.object(rag_pipeline, "rerank_chunks", side_effect=lambda q, c, k: (c[:k], True)) as rerank:
             result = rag_pipeline.retrieve_context("q", MagicMock(), None, 4)
         assert search.call_args.kwargs["top_k"] == 12
@@ -541,6 +542,7 @@ class TestReranking:
         with patch.object(rag_pipeline, "get_settings", return_value=settings), \
              patch.object(rag_pipeline, "embed_query", return_value=[0.0] * 384), \
              patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(4)) as search, \
+             patch.object(rag_pipeline, "search_keyword_chunks", return_value=[]), \
              patch.object(rag_pipeline, "rerank_chunks") as rerank:
             result = rag_pipeline.retrieve_context("q", MagicMock(), None, 4)
         assert search.call_args.kwargs["top_k"] == 4
@@ -859,3 +861,67 @@ class TestAnalytics:
         assert len(days) == 7
         assert days[0]["date"] == date(2026, 12, 15)
         assert [d["queries"] for d in days] == [0, 0, 0, 0, 3, 0, 1]
+
+
+class TestHybridSearch:
+    """Keyword (full-text) candidates are fused with vector candidates."""
+
+    def test_tsquery_keeps_only_words(self):
+        from app.core.vector_store import keyword_tsquery
+        assert keyword_tsquery("How much annual leave?") == "how | much | annual | leave"
+        # tsquery operators and quotes from user input never reach Postgres
+        assert keyword_tsquery("leave' & !(salary) | <-> :*") == "leave | salary"
+        assert keyword_tsquery("Leave LEAVE leave") == "leave"
+        assert keyword_tsquery("?! a") is None
+
+    def test_tsquery_is_capped(self):
+        from app.core.vector_store import keyword_tsquery
+        q = " ".join(f"word{i}" for i in range(100))
+        assert keyword_tsquery(q).count("|") == 31
+
+    def test_rrf_rewards_chunks_found_by_both(self):
+        from app.core.vector_store import fuse_rankings
+        vec = _candidates(4)                       # chunks 0,1,2,3
+        kw = [_candidates(4)[3], {**_candidates(1)[0], "chunk_index": 99}]  # 3, then a new one
+        fused = fuse_rankings(vec, kw)
+        ids = [c["chunk_index"] for c in fused]
+        assert ids[0] == 3                         # in both lists → first
+        assert sorted(ids) == [0, 1, 2, 3, 99]     # union, no duplicates
+
+    def test_keyword_only_chunk_reaches_the_reranker(self):
+        from app.core import rag_pipeline
+        handbook = {"chunk_index": 7, "text": "Annual leave: 21 working days", "document_id": "hb",
+                    "filename": "company_handbook.txt", "distance": 0.5}
+        with patch.object(rag_pipeline, "embed_query", return_value=[0.0] * 384), \
+             patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)), \
+             patch.object(rag_pipeline, "search_keyword_chunks", return_value=[handbook]) as kw, \
+             patch.object(rag_pipeline, "rerank_chunks", side_effect=lambda q, c, k: (c[:k], True)) as rerank:
+            rag_pipeline.retrieve_context("How much annual leave?", MagicMock(), ["hb", "d"], 4)
+        candidates = rerank.call_args.args[1]
+        assert handbook in candidates and len(candidates) == 13
+        assert kw.call_args.kwargs["document_ids"] == ["hb", "d"]
+        assert kw.call_args.kwargs["top_k"] == 6
+
+    def test_keyword_failure_falls_back_to_vector(self):
+        from app.core import rag_pipeline
+        db = MagicMock()
+        with patch.object(rag_pipeline, "embed_query", return_value=[0.0] * 384), \
+             patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)), \
+             patch.object(rag_pipeline, "search_keyword_chunks", side_effect=RuntimeError("fts broke")), \
+             patch.object(rag_pipeline, "rerank_chunks", side_effect=lambda q, c, k: (c[:k], True)) as rerank:
+            result = rag_pipeline.retrieve_context("q", db, None, 4)
+        assert len(rerank.call_args.args[1]) == 12
+        assert len(result.chunks) == 4
+        db.rollback.assert_called_once()
+
+    def test_hybrid_can_be_switched_off(self):
+        from app.core import rag_pipeline
+        settings = rag_pipeline.get_settings().model_copy(update={"enable_hybrid_search": False})
+        with patch.object(rag_pipeline, "get_settings", return_value=settings), \
+             patch.object(rag_pipeline, "embed_query", return_value=[0.0] * 384), \
+             patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)), \
+             patch.object(rag_pipeline, "search_keyword_chunks") as kw, \
+             patch.object(rag_pipeline, "rerank_chunks", side_effect=lambda q, c, k: (c[:k], True)):
+            rag_pipeline.retrieve_context("q", MagicMock(), None, 4)
+        kw.assert_not_called()
+

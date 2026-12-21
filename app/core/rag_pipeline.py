@@ -38,7 +38,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.core.embeddings import embed_query
 from app.core.reranker import rerank_chunks
-from app.core.vector_store import search_similar_chunks
+from app.core.vector_store import fuse_rankings, search_keyword_chunks, search_similar_chunks
 from app.db import crud
 from app.db.database import SessionLocal
 from app.schemas.schemas import QueryResponse, SourceChunk
@@ -122,8 +122,10 @@ def retrieve_context(
     Shared by the blocking and the streaming pipelines, so both answer
     from exactly the same context.
 
-    With reranking on, pgvector returns a wider net of rerank_top_n
-    candidates and the cross-encoder keeps the best top_k of them.
+    Candidates come from two searches, fused by rank (hybrid search):
+      - pgvector: the rerank_top_n nearest chunks by meaning
+      - Postgres full-text: the keyword_top_n best matches on the words
+    The cross-encoder then keeps the best top_k of the combined set.
 
     Raises:
         ValueError: If no chunks are found (empty store or unknown document IDs).
@@ -144,6 +146,22 @@ def retrieve_context(
         document_ids=document_ids,
     )
 
+    if settings.enable_hybrid_search:
+        try:
+            keyword_chunks = search_keyword_chunks(
+                db,
+                question=question,
+                query_embedding=query_vector,
+                top_k=settings.keyword_top_n,
+                document_ids=document_ids,
+            )
+        except Exception as e:
+            # Keyword search is an addition: never fail a question because of it
+            logger.warning(f"Keyword search failed, using vector results only: {e}", exc_info=True)
+            db.rollback()
+            keyword_chunks = []
+        retrieved_chunks = fuse_rankings(retrieved_chunks, keyword_chunks)
+
     if not retrieved_chunks:
         # No chunks means either the vector store is empty or the
         # document_id filter returned nothing — tell the user clearly
@@ -152,7 +170,7 @@ def retrieve_context(
             "Make sure documents have been ingested before querying."
         )
 
-    logger.info(f"Retrieved {len(retrieved_chunks)} chunks from pgvector")
+    logger.info(f"Retrieved {len(retrieved_chunks)} candidate chunks")
 
     if settings.enable_reranking:
         chunks, reranked = rerank_chunks(question, retrieved_chunks, top_k)
