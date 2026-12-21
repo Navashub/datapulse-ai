@@ -137,7 +137,7 @@ def query_documents_stream(
     start_time = time.perf_counter()
 
     try:
-        retrieved_chunks = retrieve_context(
+        retrieved_chunks, reranked = retrieve_context(
             request.question, db, request.scope(), request.top_k
         )
     except ValueError as e:
@@ -151,7 +151,7 @@ def query_documents_stream(
 
     return StreamingResponse(
         stream_rag_pipeline(
-            request.question, retrieved_chunks, request.scope(), start_time
+            request.question, retrieved_chunks, request.scope(), start_time, reranked
         ),
         media_type="text/event-stream",
         headers={

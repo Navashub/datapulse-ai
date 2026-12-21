@@ -122,6 +122,8 @@ GROQ_API_KEY=your_groq_api_key_here
 # Optional - defaults work for local development
 GROQ_MODEL=openai/gpt-oss-120b
 RAG_TOP_K=4
+ENABLE_RERANKING=true
+RERANK_TOP_N=12
 CHUNK_SIZE=500
 CHUNK_OVERLAP=50
 ```
@@ -230,12 +232,14 @@ Response:
       "text": "The document covers...",
       "document_id": "3f7a1b2c-...",
       "filename": "your_document.txt",
-      "score": 0.71
+      "score": 0.71,
+      "rerank_score": 6.2
     }
   ],
   "chunks_retrieved": 4,
   "response_time_seconds": 2.1,
-  "model_used": "openai/gpt-oss-120b"
+  "model_used": "openai/gpt-oss-120b",
+  "reranking_applied": true
 }
 ```
 
@@ -295,8 +299,9 @@ datapulse-ai/
 │   │   ├── chunker.py       # Text splitting + PDF extraction
 │   │   ├── embeddings.py    # FastEmbed embedding calls
 │   │   ├── vector_store.py  # pgvector store + similarity search
+│   │   ├── reranker.py      # Cross-encoder reranking of retrieved chunks
 │   │   ├── ingestion.py     # Background upload jobs (extract → chunk → embed → store)
-│   │   └── rag_pipeline.py  # Full RAG flow - retrieve → augment → generate
+│   │   └── rag_pipeline.py  # Full RAG flow - retrieve → rerank → augment → generate
 │   ├── db/
 │   │   ├── database.py      # SQLAlchemy engine + session factory
 │   │   ├── models.py        # Document, DocumentChunk (vectors), QueryHistory
@@ -304,7 +309,7 @@ datapulse-ai/
 │   └── schemas/
 │       └── schemas.py       # Pydantic request/response schemas
 ├── tests/
-│   └── test_api.py          # 48 pytest tests
+│   └── test_api.py          # 54 pytest tests
 ├── alembic/                 # Database migrations
 ├── .env.example             # Config template - copy to .env
 ├── requirements.txt         # Runtime deps (used by FastAPI Cloud)
@@ -322,8 +327,12 @@ datapulse-ai/
 
 ```
 1. RETRIEVE  Your question is converted to a vector (embedding).
-             pgvector finds the chunks most similar in meaning
+             pgvector finds the 12 chunks most similar in meaning
              to your question from your ingested documents.
+
+   RERANK    A cross-encoder reads the question together with each
+             of those 12 chunks and scores how well it answers it.
+             The best 4 go forward.
 
 2. AUGMENT   Those chunks are injected into the prompt:
              "Answer this using ONLY this information: ..."
@@ -334,6 +343,22 @@ datapulse-ai/
 
 **Analogy:** Open-book exam. We find the right pages (retrieval). The LLM reads those pages and writes the answer (generation).
 
+### Why rerank?
+
+Vector search embeds the question and each chunk *separately* and compares the vectors. It's fast enough to scan everything, but it measures "similar topic", not "answers the question". In a legal PDF, a table-of-contents line like `63. Transfer of shares.` sits right next to any question about shares, even though it answers nothing.
+
+A cross-encoder (`Xenova/ms-marco-MiniLM-L-6-v2`, 80 MB, ONNX via FastEmbed, no PyTorch) reads the question and a chunk *together*, which is far more accurate but too slow to run over every chunk. So pgvector casts a wide net (recall) and the reranker picks the best of it (precision).
+
+On "How can shares be transferred to another person?":
+
+| Rank | Vector search only | With reranking |
+|---|---|---|
+| 1 | `63. Transfer of shares.` (title only) | Directors may require evidence of the transferor's right… |
+| 2 | `63. Transfer of shares (1) Shares may be transferred by…` | `63. Transfer of shares (1) Shares may be transferred by…` |
+| 3 | `65. Transmission of shares.` (title only) | `65. Transmission of shares: If a member dies…` |
+
+It adds about 0.3 s per question. If the model can't load, retrieval falls back to vector order and the response says `"reranking_applied": false`. Turn it off with `ENABLE_RERANKING=false`.
+
 
 ## Run Tests
 
@@ -342,7 +367,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Expected: 48 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
+Expected: 54 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
 
 ---
 
@@ -399,7 +424,7 @@ The frontend is a static page on Netlify at https://datapulse-ui.netlify.app ([s
 |---|---|
 | `v0.1.0` | Initial release - working RAG API |
 | `v0.1.1` | pgvector vector store, document-aware chunking, FastAPI Cloud deployment |
-| `v0.2.0` | Reranking step after retrieval |
+| `v0.2.0` | Reranking step after retrieval ✅ |
 | `v0.3.0` | Async ingestion with background task queue ✅ |
 | `v0.4.0` | Query history endpoint + basic analytics |
 | `v0.5.0` | Streaming LLM responses ✅ |

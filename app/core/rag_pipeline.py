@@ -31,11 +31,13 @@ import logging
 import time
 import uuid
 from collections.abc import Iterator
+from typing import NamedTuple
 
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.core.embeddings import embed_query
+from app.core.reranker import rerank_chunks
 from app.core.vector_store import search_similar_chunks
 from app.db import crud
 from app.db.database import SessionLocal
@@ -103,22 +105,32 @@ GROQ_TEMPERATURE = 0.3   # Lower temperature = more factual, less creative
 GROQ_MAX_TOKENS = 1024
 
 
+class Retrieved(NamedTuple):
+    chunks: list[dict]
+    reranked: bool
+
+
 def retrieve_context(
     question: str,
     db: Session,
     document_ids: list[str] | None = None,
     top_k: int | None = None,
-) -> list[dict]:
+) -> Retrieved:
     """
-    Steps 1-2 of RAG: embed the question and fetch the closest chunks.
+    Steps 1-2 of RAG: embed the question, fetch candidates, rerank them.
 
     Shared by the blocking and the streaming pipelines, so both answer
     from exactly the same context.
 
+    With reranking on, pgvector returns a wider net of rerank_top_n
+    candidates and the cross-encoder keeps the best top_k of them.
+
     Raises:
         ValueError: If no chunks are found (empty store or unknown document IDs).
     """
-    top_k = top_k or get_settings().rag_top_k
+    settings = get_settings()
+    top_k = top_k or settings.rag_top_k
+    n_candidates = max(top_k, settings.rerank_top_n) if settings.enable_reranking else top_k
 
     # Turn the question into a vector so we can compare it to stored chunk vectors
     logger.info(f"RAG pipeline started | question='{question[:60]}...'")
@@ -128,7 +140,7 @@ def retrieve_context(
     retrieved_chunks = search_similar_chunks(
         db,
         query_embedding=query_vector,
-        top_k=top_k,
+        top_k=n_candidates,
         document_ids=document_ids,
     )
 
@@ -141,7 +153,11 @@ def retrieve_context(
         )
 
     logger.info(f"Retrieved {len(retrieved_chunks)} chunks from pgvector")
-    return retrieved_chunks
+
+    if settings.enable_reranking:
+        chunks, reranked = rerank_chunks(question, retrieved_chunks, top_k)
+        return Retrieved(chunks, reranked)
+    return Retrieved(retrieved_chunks[:top_k], False)
 
 
 def to_sources(retrieved_chunks: list[dict]) -> list[SourceChunk]:
@@ -153,6 +169,7 @@ def to_sources(retrieved_chunks: list[dict]) -> list[SourceChunk]:
             document_id=chunk["document_id"],
             filename=chunk["filename"],
             score=round(1 - chunk["distance"], 4),
+            rerank_score=chunk.get("rerank_score"),
         )
         for chunk in retrieved_chunks
     ]
@@ -211,7 +228,7 @@ def run_rag_pipeline(
     start_time = time.perf_counter()  # High-precision timer for latency tracking
 
     # ── STEPS 1-2: EMBED + RETRIEVE ──────────────────────────────────────────
-    retrieved_chunks = retrieve_context(question, db, document_ids, top_k)
+    retrieved_chunks, reranked = retrieve_context(question, db, document_ids, top_k)
 
     # ── STEP 3: BUILD THE AUGMENTED PROMPT ───────────────────────────────────
     prompt = build_rag_prompt(question, retrieved_chunks)
@@ -259,6 +276,7 @@ def run_rag_pipeline(
         chunks_retrieved=len(retrieved_chunks),
         response_time_seconds=round(elapsed, 3),
         model_used=settings.groq_model,
+        reranking_applied=reranked,
     )
 
 
@@ -274,6 +292,7 @@ def stream_rag_pipeline(
     retrieved_chunks: list[dict],
     document_ids: list[str] | None,
     start_time: float,
+    reranked: bool = False,
 ) -> Iterator[str]:
     """
     Steps 3-6 of RAG, streamed: yields SSE events as Groq generates tokens.
@@ -296,7 +315,7 @@ def stream_rag_pipeline(
     """
     settings = get_settings()
     sources = to_sources(retrieved_chunks)
-    yield sse({"sources": [s.model_dump() for s in sources], "done": False})
+    yield sse({"sources": [s.model_dump() for s in sources], "reranking_applied": reranked, "done": False})
 
     prompt = build_rag_prompt(question, retrieved_chunks)
     parts: list[str] = []
@@ -354,4 +373,5 @@ def stream_rag_pipeline(
         "chunks_retrieved": len(retrieved_chunks),
         "response_time_seconds": round(elapsed, 3),
         "model_used": settings.groq_model,
+        "reranking_applied": reranked,
     })

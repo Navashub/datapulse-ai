@@ -16,6 +16,7 @@ PATTERN — Application Factory:
 
 import logging
 import sys
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -40,6 +41,18 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+def _warm_models() -> None:
+    """Download and load the embedding and reranking models ahead of the first query."""
+    try:
+        from app.core.embeddings import get_embedding_model
+        get_embedding_model()
+        if settings.enable_reranking:
+            from app.core.reranker import get_reranker
+            get_reranker()
+    except Exception as e:  # warming is best effort; first use will retry
+        logger.warning(f"Model warm-up failed: {e}")
+
+
 # ── Lifespan ──────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -51,7 +64,11 @@ async def lifespan(app: FastAPI):
     logger.info(f"  Chunking      : {settings.chunking_strategy}")
     logger.info(f"  Debug mode    : {settings.debug}")
     logger.info("=" * 60)
+    logger.info(f"  Reranking     : {settings.reranker_model if settings.enable_reranking else 'off'}")
     logger.info("DataPulse AI is ready. API docs at /docs")
+    # Load the models in the background so the first question doesn't pay for
+    # the download, while the app still starts serving immediately.
+    threading.Thread(target=_warm_models, name="warm-models", daemon=True).start()
     yield
     logger.info("DataPulse AI shutting down. Goodbye.")
 
