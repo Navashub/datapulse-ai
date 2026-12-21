@@ -26,9 +26,11 @@ ANALOGY:
   RAG is the person finding the right pages.
 """
 
+import json
 import logging
 import time
 import uuid
+from collections.abc import Iterator
 
 from sqlalchemy.orm import Session
 
@@ -36,6 +38,7 @@ from app.config import get_settings
 from app.core.embeddings import embed_query
 from app.core.vector_store import search_similar_chunks
 from app.db import crud
+from app.db.database import SessionLocal
 from app.schemas.schemas import QueryResponse, SourceChunk
 
 logger = logging.getLogger(__name__)
@@ -96,49 +99,31 @@ ANSWER:"""
     return prompt
 
 
-def run_rag_pipeline(
+GROQ_TEMPERATURE = 0.3   # Lower temperature = more factual, less creative
+GROQ_MAX_TOKENS = 1024
+
+
+def retrieve_context(
     question: str,
     db: Session,
     document_ids: list[str] | None = None,
     top_k: int | None = None,
-) -> QueryResponse:
+) -> list[dict]:
     """
-    Execute the full RAG pipeline: retrieve → augment → generate → log.
+    Steps 1-2 of RAG: embed the question and fetch the closest chunks.
 
-    This is the core function of DataPulse AI. Every /query request
-    flows through here.
-
-    Pipeline steps:
-      1. Embed the question
-      2. Search pgvector for similar chunks
-      3. Build a prompt with the retrieved context
-      4. Send to the Groq-hosted LLM and get an answer
-      5. Log the query to PostgreSQL
-      6. Return a structured response with sources
-
-    Args:
-        question:    The user's natural language question.
-        db:          SQLAlchemy session (injected by FastAPI).
-        document_ids: Optional — scope search to these documents.
-        top_k:       Number of chunks to retrieve (falls back to config default).
-
-    Returns:
-        QueryResponse with answer, sources, and metadata.
+    Shared by the blocking and the streaming pipelines, so both answer
+    from exactly the same context.
 
     Raises:
-        RuntimeError: If the Groq API call fails.
-        ValueError:   If no chunks are found (empty vector store).
+        ValueError: If no chunks are found (empty store or unknown document IDs).
     """
-    settings = get_settings()
-    top_k = top_k or settings.rag_top_k
-    start_time = time.perf_counter()  # High-precision timer for latency tracking
+    top_k = top_k or get_settings().rag_top_k
 
-    # ── STEP 1: EMBED THE QUESTION ────────────────────────────────────────────
     # Turn the question into a vector so we can compare it to stored chunk vectors
     logger.info(f"RAG pipeline started | question='{question[:60]}...'")
     query_vector = embed_query(question)
 
-    # ── STEP 2: RETRIEVE RELEVANT CHUNKS ─────────────────────────────────────
     # Ask pgvector: "which stored chunks are most similar to this question?"
     retrieved_chunks = search_similar_chunks(
         db,
@@ -156,57 +141,12 @@ def run_rag_pipeline(
         )
 
     logger.info(f"Retrieved {len(retrieved_chunks)} chunks from pgvector")
+    return retrieved_chunks
 
-    # ── STEP 3: BUILD THE AUGMENTED PROMPT ───────────────────────────────────
-    # Inject the retrieved chunks into the prompt as context
-    prompt = build_rag_prompt(question, retrieved_chunks)
 
-    # ── STEP 4: GENERATE AN ANSWER VIA GROQ ──────────────────────────
-    # Groq serves open-weight models on custom LPU hardware, so answers
-    # typically arrive in 1-2 seconds.
-    try:
-        from groq import Groq
-        groq_client = Groq(api_key=settings.groq_api_key)
-
-        logger.info(f"Sending prompt to Groq model: {settings.groq_model}")
-
-        completion = groq_client.chat.completions.create(
-            model=settings.groq_model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,   # Lower temperature = more factual, less creative
-            max_tokens=1024,
-        )
-        answer = completion.choices[0].message.content.strip()
-
-    except Exception as e:
-        raise RuntimeError(
-            f"Groq API call failed. Check your GROQ_API_KEY in .env\n"
-            f"Error: {e}"
-        ) from e
-
-    # ── STEP 5: CALCULATE RESPONSE TIME ──────────────────────────────────────
-    elapsed = time.perf_counter() - start_time
-    query_id = str(uuid.uuid4())
-
-    logger.info(f"RAG pipeline complete | time={elapsed:.2f}s | query_id={query_id}")
-
-    # ── STEP 6: LOG TO POSTGRESQL ─────────────────────────────────────────────
-    # Store every query for auditability and future analytics
-    crud.create_query_history(
-        db,
-        query_id=query_id,
-        question=question,
-        answer=answer,
-        # query_history links to one document; multi-document scopes log NULL
-        document_id=document_ids[0] if document_ids and len(document_ids) == 1 else None,
-        chunks_retrieved=len(retrieved_chunks),
-        response_time_seconds=elapsed,
-    )
-
-    # ── STEP 7: BUILD AND RETURN STRUCTURED RESPONSE ──────────────────────────
-    # Map retrieved chunks to the SourceChunk schema so callers can see
-    # exactly which parts of which documents produced the answer
-    sources = [
+def to_sources(retrieved_chunks: list[dict]) -> list[SourceChunk]:
+    """Map retrieved chunks to the public SourceChunk schema."""
+    return [
         SourceChunk(
             chunk_index=chunk["chunk_index"],
             text=chunk["text"],
@@ -217,12 +157,201 @@ def run_rag_pipeline(
         for chunk in retrieved_chunks
     ]
 
+
+def _groq_client():
+    from groq import Groq
+    return Groq(api_key=get_settings().groq_api_key)
+
+
+def _log_query(
+    db: Session,
+    *,
+    query_id: str,
+    question: str,
+    answer: str,
+    document_ids: list[str] | None,
+    chunks_retrieved: int,
+    elapsed: float,
+) -> None:
+    """Store every query for auditability and future analytics."""
+    crud.create_query_history(
+        db,
+        query_id=query_id,
+        question=question,
+        answer=answer,
+        # query_history links to one document; multi-document scopes log NULL
+        document_id=document_ids[0] if document_ids and len(document_ids) == 1 else None,
+        chunks_retrieved=chunks_retrieved,
+        response_time_seconds=elapsed,
+    )
+
+
+def run_rag_pipeline(
+    question: str,
+    db: Session,
+    document_ids: list[str] | None = None,
+    top_k: int | None = None,
+) -> QueryResponse:
+    """
+    Execute the full RAG pipeline: retrieve → augment → generate → log.
+
+    Pipeline steps:
+      1. Embed the question
+      2. Search pgvector for similar chunks
+      3. Build a prompt with the retrieved context
+      4. Send to the Groq-hosted LLM and get an answer
+      5. Log the query to PostgreSQL
+      6. Return a structured response with sources
+
+    Raises:
+        RuntimeError: If the Groq API call fails.
+        ValueError:   If no chunks are found (empty vector store).
+    """
+    settings = get_settings()
+    start_time = time.perf_counter()  # High-precision timer for latency tracking
+
+    # ── STEPS 1-2: EMBED + RETRIEVE ──────────────────────────────────────────
+    retrieved_chunks = retrieve_context(question, db, document_ids, top_k)
+
+    # ── STEP 3: BUILD THE AUGMENTED PROMPT ───────────────────────────────────
+    prompt = build_rag_prompt(question, retrieved_chunks)
+
+    # ── STEP 4: GENERATE AN ANSWER VIA GROQ ──────────────────────────────────
+    # Groq serves open-weight models on custom LPU hardware, so answers
+    # typically arrive in 1-2 seconds.
+    try:
+        logger.info(f"Sending prompt to Groq model: {settings.groq_model}")
+        completion = _groq_client().chat.completions.create(
+            model=settings.groq_model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=GROQ_TEMPERATURE,
+            max_tokens=GROQ_MAX_TOKENS,
+        )
+        answer = completion.choices[0].message.content.strip()
+
+    except Exception as e:
+        raise RuntimeError(
+            f"Groq API call failed. Check your GROQ_API_KEY in .env\n"
+            f"Error: {e}"
+        ) from e
+
+    # ── STEP 5: LOG TO POSTGRESQL ─────────────────────────────────────────────
+    elapsed = time.perf_counter() - start_time
+    query_id = str(uuid.uuid4())
+    logger.info(f"RAG pipeline complete | time={elapsed:.2f}s | query_id={query_id}")
+
+    _log_query(
+        db,
+        query_id=query_id,
+        question=question,
+        answer=answer,
+        document_ids=document_ids,
+        chunks_retrieved=len(retrieved_chunks),
+        elapsed=elapsed,
+    )
+
+    # ── STEP 6: BUILD AND RETURN STRUCTURED RESPONSE ──────────────────────────
     return QueryResponse(
         query_id=query_id,
         question=question,
         answer=answer,
-        sources=sources,
+        sources=to_sources(retrieved_chunks),
         chunks_retrieved=len(retrieved_chunks),
         response_time_seconds=round(elapsed, 3),
         model_used=settings.groq_model,
     )
+
+
+# ── Streaming (Server-Sent Events) ────────────────────────────────────────────
+
+def sse(payload: dict) -> str:
+    """Format one Server-Sent Event: a `data:` line followed by a blank line."""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def stream_rag_pipeline(
+    question: str,
+    retrieved_chunks: list[dict],
+    document_ids: list[str] | None,
+    start_time: float,
+) -> Iterator[str]:
+    """
+    Steps 3-6 of RAG, streamed: yields SSE events as Groq generates tokens.
+
+    Retrieval happens before this generator starts (see the route), so an
+    empty result can still be returned as a normal 404 instead of a stream.
+
+    Event order:
+      data: {"sources": [...], "done": false}        sources first, so the
+                                                      UI can link citations
+      data: {"token": "The", "done": false}          one per streamed delta
+      data: {"done": true, "query_id": ..., ...}     final metadata
+    or, if generation fails part-way:
+      data: {"error": "...", "done": true}
+
+    WHY SSE AND NOT WEBSOCKETS:
+      The answer only flows one way (server → browser), over a plain HTTP
+      response that proxies, CDNs and the browser already understand.
+      WebSockets add a two-way protocol we don't need here.
+    """
+    settings = get_settings()
+    sources = to_sources(retrieved_chunks)
+    yield sse({"sources": [s.model_dump() for s in sources], "done": False})
+
+    prompt = build_rag_prompt(question, retrieved_chunks)
+    parts: list[str] = []
+    stream = None
+    try:
+        logger.info(f"Streaming from Groq model: {settings.groq_model}")
+        stream = _groq_client().chat.completions.create(
+            model=settings.groq_model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=GROQ_TEMPERATURE,
+            max_tokens=GROQ_MAX_TOKENS,
+            stream=True,
+        )
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            token = chunk.choices[0].delta.content
+            if token:
+                parts.append(token)
+                yield sse({"token": token, "done": False})
+    except Exception as e:
+        logger.error(f"Groq streaming failed: {e}", exc_info=True)
+        yield sse({"error": "The language model failed to respond. Please try again.", "done": True})
+        return
+    finally:
+        if stream is not None and hasattr(stream, "close"):
+            stream.close()
+
+    answer = "".join(parts).strip()
+    elapsed = time.perf_counter() - start_time
+    query_id = str(uuid.uuid4())
+    logger.info(f"RAG stream complete | time={elapsed:.2f}s | query_id={query_id}")
+
+    # The request's session may already be closed once the response has
+    # started, so the history row is written with a session of its own.
+    # Logging must never break an answer that was already delivered.
+    try:
+        with SessionLocal() as log_db:
+            _log_query(
+                log_db,
+                query_id=query_id,
+                question=question,
+                answer=answer,
+                document_ids=document_ids,
+                chunks_retrieved=len(retrieved_chunks),
+                elapsed=elapsed,
+            )
+    except Exception as e:
+        logger.error(f"Could not log streamed query: {e}", exc_info=True)
+
+    yield sse({
+        "done": True,
+        "query_id": query_id,
+        "answer": answer,
+        "chunks_retrieved": len(retrieved_chunks),
+        "response_time_seconds": round(elapsed, 3),
+        "model_used": settings.groq_model,
+    })
