@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIMENSION = 384
 
+# Chunks embedded per ONNX pass. Peak memory grows with batch size: measured
+# on 276 chunks, batch 256 peaks at ~1.9 GB, 16 at ~440 MB, 4 at ~270 MB.
+# Small batches keep ingestion inside a 500 MB instance and are no slower.
+EMBED_BATCH_SIZE = 4
+
 
 @lru_cache(maxsize=1)
 def get_embedding_model() -> TextEmbedding:
@@ -34,7 +39,9 @@ def get_embedding_model() -> TextEmbedding:
     All subsequent calls return the cached model instantly.
     """
     logger.info(f"Loading FastEmbed model: {EMBEDDING_MODEL_NAME}")
-    model = TextEmbedding(model_name=EMBEDDING_MODEL_NAME)
+    # threads=1: the hosted instance has a fraction of one CPU, so extra
+    # ONNX threads only add memory and contention.
+    model = TextEmbedding(model_name=EMBEDDING_MODEL_NAME, threads=1)
     logger.info("Embedding model loaded successfully")
     return model
 
@@ -84,7 +91,7 @@ def embed_batch(texts: list[str]) -> list[list[float]]:
     model = get_embedding_model()
     logger.info(f"Embedding {len(texts)} chunks...")
 
-    embeddings = list(model.embed(texts))
+    embeddings = list(model.embed(texts, batch_size=EMBED_BATCH_SIZE))
     logger.info(f"Embedding complete — {len(embeddings)} vectors created")
 
     return [e.tolist() for e in embeddings]
