@@ -585,6 +585,25 @@ class TestMarkdownHeadings:
         assert chunks[0].endswith("## Appendix")
 
 
+class TestStructureChunking:
+    """Short numbered lines (e.g. a table of contents) are packed together."""
+
+    def test_short_sections_are_packed(self):
+        from app.core.chunker import chunk_by_structure
+        toc = "\n".join(f"{n}. Title number {n} about shares." for n in range(1, 41))
+        chunks = chunk_by_structure(toc, chunk_size=500, chunk_overlap=50)
+        assert len(chunks) < 10
+        assert all(len(c) <= 500 for c in chunks)
+        assert "1. Title number 1" in chunks[0] and "2. Title number 2" in chunks[0]
+
+    def test_long_sections_still_split(self):
+        from app.core.chunker import chunk_by_structure
+        text = "1. Intro\n" + ("word " * 300) + "\n2. Next\nShort body."
+        chunks = chunk_by_structure(text, chunk_size=500, chunk_overlap=50)
+        assert len(chunks) >= 3
+        assert chunks[-1].startswith("2. Next")
+
+
 class TestPrompt:
     def test_prompt_numbers_sources_and_allows_partial_answers(self):
         from app.core.rag_pipeline import build_rag_prompt
