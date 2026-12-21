@@ -5,8 +5,8 @@ This route handles the full document ingestion pipeline:
   1. Accept an uploaded file (text or PDF)
   2. Extract the raw text
   3. Split into chunks
-  4. Embed each chunk via Ollama
-  5. Store vectors in ChromaDB
+  4. Embed each chunk locally with FastEmbed
+  5. Store chunks + vectors in PostgreSQL (pgvector)
   6. Store metadata in PostgreSQL
   7. Return a summary to the caller
 
@@ -23,10 +23,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings, Settings
 from app.core.chunker import chunk_document, extract_text_from_file
 from app.core.embeddings import embed_batch
-from app.core.vector_store import (
-    get_lancedb_table,
-    store_chunks,
-)
+from app.core.vector_store import store_chunks
 from app.db.crud import create_document
 from app.db.database import get_db
 from app.schemas.schemas import IngestResponse
@@ -136,7 +133,7 @@ async def ingest_document(
     logger.info(f"Split into {len(chunks)} chunks")
 
     # ── EMBED CHUNKS ──────────────────────────────────────────────────────────
-    # This is the slowest step — each chunk makes a call to Ollama
+    # The slowest step — runs the ONNX embedding model over every chunk
     try:
         embeddings = embed_batch(chunks)
     except RuntimeError as e:
@@ -145,27 +142,19 @@ async def ingest_document(
             detail=str(e),
         )
 
-    # ── STORE IN CHROMADB ─────────────────────────────────────────────────────
+    # ── STORE CHUNKS + METADATA IN POSTGRESQL (ONE TRANSACTION) ───────────────
+    # store_chunks only stages the rows; create_document commits them together
+    # with the document row, so a document never exists without its vectors.
     document_id = str(uuid.uuid4())
 
     try:
-        table = get_lancedb_table()
         store_chunks(
-            table,
+            db,
             chunks=chunks,
             embeddings=embeddings,
             document_id=document_id,
             filename=filename,
         )
-    except Exception as e:
-        logger.error(f"ChromaDB storage failed: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to store document vectors: {e}",
-        )
-
-    # ── STORE METADATA IN POSTGRESQL ──────────────────────────────────────────
-    try:
         document = create_document(
             db,
             doc_id=document_id,
@@ -173,13 +162,14 @@ async def ingest_document(
             file_type=file_type,
             char_count=len(text),
             chunk_count=len(chunks),
-            chroma_collection=settings.chroma_collection_name,
+            vector_store="pgvector",
         )
     except Exception as e:
+        db.rollback()
         logger.error(f"PostgreSQL storage failed: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to save document metadata: {e}",
+            detail=f"Failed to save document: {e}",
         )
 
     logger.info(

@@ -1,0 +1,7 @@
+tests/
+documents/
+myvenv/
+chroma_db/
+lancedb_data/
+.pytest_cache/
+*.md

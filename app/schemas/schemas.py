@@ -58,7 +58,7 @@ class DocumentResponse(BaseModel):
     file_type: str
     char_count: int
     chunk_count: int
-    chroma_collection: str
+    vector_store: str
     created_at: datetime
 
     model_config = {"from_attributes": True}

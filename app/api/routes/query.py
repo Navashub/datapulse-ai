@@ -29,7 +29,7 @@ router = APIRouter()
     description=(
         "Ask a natural language question. The RAG pipeline retrieves "
         "relevant chunks from your ingested documents and generates "
-        "a grounded answer using a local Ollama model."
+        "a grounded answer using an LLM served by Groq."
     ),
 )
 async def query_documents(
@@ -56,7 +56,7 @@ async def query_documents(
 
     Raises:
         404: No relevant content found (empty vector store or bad document_id).
-        500: Ollama unreachable or pipeline failure.
+        500: LLM call failed or pipeline failure.
     """
     logger.info(
         f"Query received: '{request.question[:60]}' "
@@ -86,7 +86,7 @@ async def query_documents(
         )
 
     except RuntimeError as e:
-        # RuntimeError means Ollama is down or model not pulled —
+        # RuntimeError means the LLM call failed —
         # a server-side infrastructure problem
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

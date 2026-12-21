@@ -2,7 +2,7 @@
 
 An AI-powered document intelligence API. Upload any document, ask questions in plain English, get answers grounded in your actual content - with source citations.
 
-**Live demo:** https://datapulse-ai-zsv7.onrender.com/docs
+**Live API docs:** __LIVE_URL__/docs
 
 ---
 
@@ -11,8 +11,8 @@ An AI-powered document intelligence API. Upload any document, ask questions in p
 - Ingests `.txt`, `.md`, and `.pdf` documents
 - Extracts and splits text into overlapping chunks
 - Converts chunks into embeddings using FastEmbed (BAAI/bge-small-en-v1.5)
-- Stores vectors in a local LanceDB vector store
-- Persists document metadata and query history in PostgreSQL
+- Stores vectors in PostgreSQL with **pgvector** (HNSW index, cosine distance), next to document metadata and query history
+- Uses document-type-aware chunking (Markdown headings, PDF pages, plain-text paragraphs)
 - Answers questions using a RAG (Retrieval-Augmented Generation) pipeline powered by Groq
 - Returns the answer plus the exact source chunks used - no black-box responses
 
@@ -27,13 +27,13 @@ User Question
  FastAPI Route ──► embed question (FastEmbed)
                         │
                         ▼
-                  LanceDB search ──► top-K relevant chunks
+              pgvector search ──► top-K relevant chunks
                         │
                         ▼
                   Build prompt (question + chunks)
                         │
                         ▼
-                  Groq LLM (llama3-8b-8192) ──► answer
+                  Groq LLM (gpt-oss-120b) ──► answer
                         │
                         ▼
                  Log to PostgreSQL
@@ -50,19 +50,19 @@ User Question
 |---|---|
 | API framework | FastAPI |
 | Embeddings | FastEmbed - `BAAI/bge-small-en-v1.5` (384 dims, ONNX runtime) |
-| LLM / Generation | Groq API - `llama3-8b-8192` |
-| Vector database | LanceDB (local file-based, no C++ required) |
+| LLM / Generation | Groq API - `openai/gpt-oss-120b` |
+| Vector database | pgvector in PostgreSQL (HNSW, cosine) |
 | Relational database | PostgreSQL via NeonDB |
 | ORM + migrations | SQLAlchemy + Alembic |
 | PDF parsing | pypdf |
-| Deployment | Render (backend) |
+| Deployment | FastAPI Cloud (API), Netlify ([frontend](https://github.com/Navashub/datapulse-ui)) |
 
 ---
 
 ## Prerequisites
 
-- Python 3.11+
-- PostgreSQL 14+ **or** a free [NeonDB](https://neon.tech) account
+- Python 3.12+
+- PostgreSQL 14+ with the pgvector extension **or** a free [NeonDB](https://neon.tech) account
 - A free [Groq API key](https://console.groq.com)
 - Git
 
@@ -120,9 +120,7 @@ DATABASE_URL=postgresql://user:password@ep-xxxx.aws.neon.tech/neondb?sslmode=req
 GROQ_API_KEY=your_groq_api_key_here
 
 # Optional - defaults work for local development
-GROQ_MODEL=llama3-8b-8192
-CHROMA_PERSIST_DIRECTORY=./lancedb_data
-CHROMA_COLLECTION_NAME=datapulse_documents
+GROQ_MODEL=openai/gpt-oss-120b
 RAG_TOP_K=4
 CHUNK_SIZE=500
 CHUNK_OVERLAP=50
@@ -134,7 +132,7 @@ CHUNK_OVERLAP=50
 psql -U postgres -c "CREATE DATABASE datapulse_db;"
 ```
 
-Skip this step if you are using NeonDB - your database already exists.
+Skip this step if you are using NeonDB - your database already exists, and pgvector is available out of the box. The migrations run `CREATE EXTENSION IF NOT EXISTS vector` for you.
 
 ### 7. Run database migrations
 
@@ -154,11 +152,12 @@ You should see:
 ```
 ============================================================
   DataPulse AI v1.0.0
-  Groq model    : llama3-8b-8192
-  Embed model   : BAAI/bge-small-en-v1.5
-  LanceDB path  : ./lancedb_data
+  LLM (Groq)    : openai/gpt-oss-120b
+  Vector store  : PostgreSQL + pgvector
+  Chunking      : auto
+  Debug mode    : False
 ============================================================
-DataPulse AI is ready. Visit http://localhost:8000/docs
+DataPulse AI is ready. API docs at /docs
 ```
 
 ---
@@ -221,7 +220,7 @@ Response:
   ],
   "chunks_retrieved": 4,
   "response_time_seconds": 2.1,
-  "model_used": "llama3-8b-8192"
+  "model_used": "openai/gpt-oss-120b"
 }
 ```
 
@@ -256,20 +255,20 @@ datapulse-ai/
 │   ├── core/
 │   │   ├── chunker.py       # Text splitting + PDF extraction
 │   │   ├── embeddings.py    # FastEmbed embedding calls
-│   │   ├── vector_store.py  # LanceDB interface (store, search, delete)
+│   │   ├── vector_store.py  # pgvector store + similarity search
 │   │   └── rag_pipeline.py  # Full RAG flow - retrieve → augment → generate
 │   ├── db/
 │   │   ├── database.py      # SQLAlchemy engine + session factory
-│   │   ├── models.py        # Document + QueryHistory ORM models
+│   │   ├── models.py        # Document, DocumentChunk (vectors), QueryHistory
 │   │   └── crud.py          # All database read/write operations
 │   └── schemas/
 │       └── schemas.py       # Pydantic request/response schemas
 ├── tests/
-│   └── test_api.py          # 18 pytest tests
+│   └── test_api.py          # 23 pytest tests
 ├── alembic/                 # Database migrations
 ├── .env.example             # Config template - copy to .env
-├── render.yaml              # Render deployment config
-├── requirements.txt
+├── requirements.txt         # Runtime deps (used by FastAPI Cloud)
+├── requirements-dev.txt     # + test deps
 └── README.md
 ```
 
@@ -283,7 +282,7 @@ datapulse-ai/
 
 ```
 1. RETRIEVE  Your question is converted to a vector (embedding).
-             LanceDB finds the chunks most similar in meaning
+             pgvector finds the chunks most similar in meaning
              to your question from your ingested documents.
 
 2. AUGMENT   Those chunks are injected into the prompt:
@@ -299,10 +298,11 @@ datapulse-ai/
 ## Run Tests
 
 ```bash
+pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Expected: 18 tests, all passing. External dependencies (Groq, LanceDB, PostgreSQL) are mocked so tests run without any live services.
+Expected: 23 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
 
 ---
 
@@ -326,28 +326,30 @@ python -m alembic upgrade head
 python -m uvicorn app.main:app --reload --port 8001
 ```
 
-### Windows - packages fail to install
-```bash
-# Install in stages to isolate failures
-pip install fastapi uvicorn[standard] pydantic pydantic-settings python-multipart
-pip install sqlalchemy alembic psycopg2-binary
-pip install python-dotenv httpx==0.27.0 pypdf groq
-pip install fastembed lancedb pyarrow
-pip install pytest pytest-asyncio
-```
+### `type "vector" does not exist`
+The pgvector extension is not enabled. Run `python -m alembic upgrade head`, which enables it; on self-hosted PostgreSQL, install pgvector first.
 
 ---
 
 ## Deployment
 
-This project is configured for one-click deployment on [Render](https://render.com).
+The API runs on [FastAPI Cloud](https://fastapicloud.com). The free Hobby plan is enough for it, because nothing is stored on the instance's disk: vectors, metadata and query history all live in Neon PostgreSQL.
 
-See `render.yaml` for the full configuration. Set these environment variables in your Render dashboard before deploying:
+```bash
+pip install "fastapi[standard]"
+fastapi login
+python -m alembic upgrade head      # apply migrations to your database
+fastapi deploy                      # finds app/main.py, installs requirements.txt
+```
 
-- `DATABASE_URL` - your NeonDB connection string
-- `GROQ_API_KEY` - your Groq API key
+Set the environment variables once (stored encrypted):
 
-Everything else uses the defaults in `render.yaml`.
+```bash
+fastapi cloud env set --secret DATABASE_URL "postgresql://..."
+fastapi cloud env set --secret GROQ_API_KEY "gsk_..."
+```
+
+The frontend is a static page on Netlify: [datapulse-ui](https://github.com/Navashub/datapulse-ui).
 
 ---
 
@@ -355,7 +357,8 @@ Everything else uses the defaults in `render.yaml`.
 
 | Version | Planned |
 |---|---|
-| `v0.1.0` | Initial release - working RAG API, deployed on Render |
+| `v0.1.0` | Initial release - working RAG API |
+| `v0.1.1` | pgvector vector store, document-aware chunking, FastAPI Cloud deployment |
 | `v0.2.0` | Reranking step after retrieval |
 | `v0.3.0` | Async ingestion with background task queue |
 | `v0.4.0` | Query history endpoint + basic analytics |

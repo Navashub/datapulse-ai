@@ -32,32 +32,8 @@ class Settings(BaseSettings):
     # postgresql://username:password@host:port/database_name
     database_url: str
 
-    # ── ChromaDB ─────────────────────────────────────────────────────────────
-    # Directory where ChromaDB will persist its vector data on disk.
-    # ChromaDB creates this folder automatically if it doesn't exist.
-    chroma_persist_directory: str = "./chroma_db"
-
-    # Name of the collection inside ChromaDB where we store our embeddings.
-    # Think of it like a table name inside the vector database.
-    chroma_collection_name: str = "datapulse_documents"
-
-    # ── Ollama ────────────────────────────────────────────────────────────────
-    # Ollama runs a local REST API server (default: http://localhost:11434).
-    # The SDK uses this base URL to communicate with your local Ollama instance.
-    ollama_base_url: str = "http://localhost:11434"
-
-    # The Ollama model to use for generating answers (chat/generation).
-    # Students can change this to any model they have pulled locally,
-    # e.g. "llama3.1:8b" for higher quality, "phi3" for speed.
-    ollama_chat_model: str = "llama3.2"
-
-    # The Ollama model to use for creating embeddings (turning text into vectors).
-    # nomic-embed-text is purpose-built for embeddings — much better than using
-    # a chat model for this task.
-    ollama_embedding_model: str = "nomic-embed-text"
-
     # ── RAG Pipeline Tuning ───────────────────────────────────────────────────
-    # How many text chunks to retrieve from ChromaDB before sending to the LLM.
+    # How many text chunks to retrieve from pgvector before sending to the LLM.
     # Higher = more context, but also more tokens for the LLM to process.
     rag_top_k: int = 4
 
@@ -69,11 +45,10 @@ class Settings(BaseSettings):
     # Overlap prevents answers being cut off at chunk boundaries.
     chunk_overlap: int = 50
     chunking_strategy: str = "auto"
-    # ── Groq API (replaces Ollama for cloud deployment) ───────────────────────────
+
+    # ── Groq API (LLM generation) ─────────────────────────────────────────────
     groq_api_key: str = ""
-    groq_model: str = "llama3-8b-8192"      # same llama3 family, runs on Groq cloud
-    groq_embedding_model: str = "nomic-embed-text"  # still use Ollama for embeddings locally
-                                                    # or switch to a cloud option
+    groq_model: str = "openai/gpt-oss-120b"
 
     # Tell pydantic-settings to load from a .env file automatically.
     # extra="ignore" means unknown variables in .env don't cause errors —

@@ -25,7 +25,7 @@ async def health_check(settings: Settings = Depends(get_settings)) -> HealthResp
     """
     Confirm the API is running and return basic app info.
 
-    This route has no DB or Ollama calls — it should always respond
+    This route has no DB or LLM calls — it should always respond
     instantly. If this endpoint is slow, the problem is the server
     itself, not a dependency.
     """
