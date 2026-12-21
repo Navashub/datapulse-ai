@@ -48,26 +48,26 @@ async def query_documents(
     Keeping routes thin like this makes them easy to read and test.
 
     Args:
-        request: Validated QueryRequest (question, optional document_id, top_k).
+        request: Validated QueryRequest (question, optional document_ids, top_k).
         db:      PostgreSQL session for logging query history.
 
     Returns:
         QueryResponse with answer, sources, and performance metadata.
 
     Raises:
-        404: No relevant content found (empty vector store or bad document_id).
+        404: No relevant content found (empty vector store or unknown document IDs).
         500: LLM call failed or pipeline failure.
     """
     logger.info(
         f"Query received: '{request.question[:60]}' "
-        f"| doc_id={request.document_id} | top_k={request.top_k}"
+        f"| scope={request.scope() or 'all'} | top_k={request.top_k}"
     )
 
     try:
         response = run_rag_pipeline(
             question=request.question,
             db=db,
-            document_id=request.document_id,
+            document_ids=request.scope(),
             top_k=request.top_k,
         )
         # If the pipeline returns a Pydantic model (or a mock with

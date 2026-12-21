@@ -269,6 +269,56 @@ class TestQueryValidation:
         # Should not be a validation error — the pipeline mock handles the rest
         assert response.status_code != 422
 
+    def test_query_passes_selected_documents_to_pipeline(self):
+        """document_ids from the request must reach the pipeline as its scope."""
+        mock_response = MagicMock()
+        mock_response.model_dump.return_value = {
+            "query_id": str(uuid.uuid4()),
+            "question": "Compare these documents",
+            "answer": "...",
+            "sources": [],
+            "chunks_retrieved": 0,
+            "response_time_seconds": 0.5,
+            "model_used": "openai/gpt-oss-120b",
+        }
+
+        with patch("app.api.routes.query.run_rag_pipeline", return_value=mock_response) as run:
+            client.post(
+                "/api/v1/query",
+                json={"question": "Compare these documents", "document_ids": ["a", "b"]},
+            )
+
+        assert run.call_args.kwargs["document_ids"] == ["a", "b"]
+
+    def test_query_rejects_too_many_documents(self):
+        """More than 50 document_ids must be rejected at validation."""
+        response = client.post(
+            "/api/v1/query",
+            json={"question": "Too many", "document_ids": [str(i) for i in range(51)]},
+        )
+        assert response.status_code == 422
+
+
+class TestQueryScope:
+    """QueryRequest.scope() merges the legacy and list forms of the filter."""
+
+    def test_no_filter_means_all_documents(self):
+        from app.schemas.schemas import QueryRequest
+        assert QueryRequest(question="What is this?").scope() is None
+
+    def test_legacy_single_document_id(self):
+        from app.schemas.schemas import QueryRequest
+        assert QueryRequest(question="What is this?", document_id="a").scope() == ["a"]
+
+    def test_merges_and_deduplicates(self):
+        from app.schemas.schemas import QueryRequest
+        req = QueryRequest(question="What is this?", document_ids=["a", "b"], document_id="a")
+        assert req.scope() == ["a", "b"]
+
+    def test_empty_list_means_all_documents(self):
+        from app.schemas.schemas import QueryRequest
+        assert QueryRequest(question="What is this?", document_ids=[]).scope() is None
+
 
 # ── Test 5: Chunker Unit Tests ────────────────────────────────────────────────
 

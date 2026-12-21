@@ -83,7 +83,7 @@ def search_similar_chunks(
     *,
     query_embedding: list[float],
     top_k: int = 4,
-    document_id: str | None = None,
+    document_ids: list[str] | None = None,
 ) -> list[dict]:
     """
     Find the top-K chunks closest in meaning to a query vector.
@@ -95,7 +95,7 @@ def search_similar_chunks(
         db:              SQLAlchemy session.
         query_embedding: The embedded question vector.
         top_k:           How many chunks to return.
-        document_id:     If set, filter results to this document only.
+        document_ids:    If set, only search chunks of these documents.
 
     Returns:
         List of dicts with keys: text, document_id, filename,
@@ -110,8 +110,8 @@ def search_similar_chunks(
         DocumentChunk.chunk_index,
         distance,
     )
-    if document_id:
-        stmt = stmt.where(DocumentChunk.document_id == document_id)
+    if document_ids:
+        stmt = stmt.where(DocumentChunk.document_id.in_(document_ids))
     stmt = stmt.order_by(distance).limit(top_k)
 
     chunks_out = [
@@ -127,6 +127,6 @@ def search_similar_chunks(
 
     logger.info(
         f"pgvector search returned {len(chunks_out)} chunks "
-        f"(top_k={top_k}, filtered_by_doc={document_id is not None})"
+        f"(top_k={top_k}, scoped_to={len(document_ids) if document_ids else 'all'} docs)"
     )
     return chunks_out

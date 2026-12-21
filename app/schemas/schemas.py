@@ -76,10 +76,11 @@ class QueryRequest(BaseModel):
     """
     Request body for POST /query.
 
-    question    : the natural language question to answer
-    document_id : optional — if provided, search only within that document.
-                  If omitted, search across ALL ingested documents.
-    top_k       : how many chunks to retrieve — overrides the server default.
+    question     : the natural language question to answer
+    document_ids : optional — search only within these documents.
+                   If omitted (and no document_id), search ALL documents.
+    document_id  : optional, single-document form kept for older clients.
+    top_k        : how many chunks to retrieve — overrides the server default.
     """
     question: str = Field(
         ...,                          # ... means required — no default
@@ -88,9 +89,14 @@ class QueryRequest(BaseModel):
         description="The question to ask about your documents",
         examples=["What are the key findings in this report?"],
     )
+    document_ids: list[str] | None = Field(
+        default=None,
+        max_length=50,
+        description="Scope the search to these document IDs (optional)",
+    )
     document_id: str | None = Field(
         default=None,
-        description="Scope the search to a specific document ID (optional)",
+        description="Scope the search to one document ID (optional, legacy)",
     )
     top_k: int = Field(
         default=4,
@@ -98,6 +104,13 @@ class QueryRequest(BaseModel):
         le=10,                        # le = less than or equal to
         description="Number of document chunks to retrieve (1–10)",
     )
+
+    def scope(self) -> list[str] | None:
+        """Document IDs to search, merging both fields; None means all."""
+        ids = list(self.document_ids or [])
+        if self.document_id:
+            ids.append(self.document_id)
+        return list(dict.fromkeys(ids)) or None
 
 
 class SourceChunk(BaseModel):
@@ -111,6 +124,10 @@ class SourceChunk(BaseModel):
     text: str
     document_id: str
     filename: str
+    score: float | None = Field(
+        default=None,
+        description="Cosine similarity to the question (1 = identical meaning)",
+    )
 
 
 class QueryResponse(BaseModel):
@@ -126,7 +143,7 @@ class QueryResponse(BaseModel):
     sources: list[SourceChunk]        # The chunks the LLM used to answer
     chunks_retrieved: int
     response_time_seconds: float
-    model_used: str                   # e.g. "llama3.2" — useful for debugging
+    model_used: str                   # e.g. "openai/gpt-oss-120b"
 
 
 # ── Error ─────────────────────────────────────────────────────────────────────
