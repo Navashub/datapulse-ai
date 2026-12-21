@@ -133,6 +133,13 @@ class SourceChunk(BaseModel):
         default=None,
         description="Cosine similarity to the question (1 = identical meaning)",
     )
+    rerank_score: float | None = Field(
+        default=None,
+        description=(
+            "Cross-encoder relevance (raw logit, higher = more relevant). "
+            "Null when reranking was not applied."
+        ),
+    )
 
 
 class QueryResponse(BaseModel):
@@ -149,6 +156,7 @@ class QueryResponse(BaseModel):
     chunks_retrieved: int
     response_time_seconds: float
     model_used: str                   # e.g. "openai/gpt-oss-120b"
+    reranking_applied: bool = False   # True when a cross-encoder picked the sources
 
 
 # ── Error ─────────────────────────────────────────────────────────────────────

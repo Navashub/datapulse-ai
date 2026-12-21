@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     # Higher = more context, but also more tokens for the LLM to process.
     rag_top_k: int = 4
 
+    # Reranking: fetch rerank_top_n candidates from pgvector, re-score each
+    # (question, chunk) pair with a cross-encoder, keep the best rag_top_k.
+    enable_reranking: bool = True
+    rerank_top_n: int = 12
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+
     # Maximum number of characters per text chunk when splitting documents.
     # Smaller chunks = more precise retrieval. Larger chunks = more context per result.
     chunk_size: int = 500

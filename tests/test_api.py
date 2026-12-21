@@ -424,6 +424,8 @@ def _groq_stream(tokens):
     return chunks
 
 
+from app.core.rag_pipeline import Retrieved  # noqa: E402
+
 RETRIEVED = [{
     "chunk_index": 0, "text": "Falcon launches on 14 March.",
     "document_id": "doc-1", "filename": "falcon.md", "distance": 0.2,
@@ -436,7 +438,7 @@ class TestQueryStream:
     def test_streams_sources_tokens_and_final_event(self):
         groq = MagicMock()
         groq.chat.completions.create.return_value = _groq_stream(["Falcon ", "launches ", None, "on 14 March [1]."])
-        with patch("app.api.routes.query.retrieve_context", return_value=RETRIEVED), \
+        with patch("app.api.routes.query.retrieve_context", return_value=Retrieved(RETRIEVED, False)), \
              patch("app.core.rag_pipeline._groq_client", return_value=groq), \
              patch("app.core.rag_pipeline.SessionLocal"), \
              patch("app.core.rag_pipeline.crud.create_query_history") as log:
@@ -463,7 +465,7 @@ class TestQueryStream:
     def test_llm_failure_becomes_an_error_event(self):
         groq = MagicMock()
         groq.chat.completions.create.side_effect = RuntimeError("secret upstream detail")
-        with patch("app.api.routes.query.retrieve_context", return_value=RETRIEVED), \
+        with patch("app.api.routes.query.retrieve_context", return_value=Retrieved(RETRIEVED, False)), \
              patch("app.core.rag_pipeline._groq_client", return_value=groq):
             response = client.post("/api/v1/query/stream", json={"question": "When does Falcon launch?"})
         events = _sse_events(response.text)
@@ -474,7 +476,7 @@ class TestQueryStream:
     def test_logging_failure_does_not_break_the_answer(self):
         groq = MagicMock()
         groq.chat.completions.create.return_value = _groq_stream(["Hi."])
-        with patch("app.api.routes.query.retrieve_context", return_value=RETRIEVED), \
+        with patch("app.api.routes.query.retrieve_context", return_value=Retrieved(RETRIEVED, False)), \
              patch("app.core.rag_pipeline._groq_client", return_value=groq), \
              patch("app.core.rag_pipeline.SessionLocal", side_effect=RuntimeError("db down")):
             response = client.post("/api/v1/query/stream", json={"question": "Say hi"})
@@ -484,6 +486,80 @@ class TestQueryStream:
     def test_validation_still_applies(self):
         response = client.post("/api/v1/query/stream", json={"question": ""})
         assert response.status_code == 422
+
+
+def _candidates(n: int) -> list[dict]:
+    return [
+        {"chunk_index": i, "text": f"chunk {i}", "document_id": "d", "filename": "f.txt", "distance": 0.1 + i / 100}
+        for i in range(n)
+    ]
+
+
+class TestReranking:
+    """A cross-encoder re-orders vector candidates; failures fall back safely."""
+
+    def test_keeps_the_best_scored_chunks_in_score_order(self):
+        from app.core.reranker import rerank_chunks
+        model = MagicMock()
+        model.rerank.return_value = iter([-5.0, 1.0, -9.0, 7.5, 0.2, -1.0])
+        with patch("app.core.reranker.get_reranker", return_value=model):
+            kept, reranked = rerank_chunks("q", _candidates(6), top_k=3)
+        assert reranked is True
+        assert [c["chunk_index"] for c in kept] == [3, 1, 4]
+        assert kept[0]["rerank_score"] == 7.5
+        assert model.rerank.call_args.args[1] == [f"chunk {i}" for i in range(6)]
+
+    def test_falls_back_to_vector_order_when_the_model_fails(self):
+        from app.core.reranker import rerank_chunks
+        with patch("app.core.reranker.get_reranker", side_effect=RuntimeError("download failed")):
+            kept, reranked = rerank_chunks("q", _candidates(6), top_k=3)
+        assert reranked is False
+        assert [c["chunk_index"] for c in kept] == [0, 1, 2]
+        assert "rerank_score" not in kept[0]
+
+    def test_falls_back_when_score_count_is_wrong(self):
+        from app.core.reranker import rerank_chunks
+        model = MagicMock()
+        model.rerank.return_value = iter([1.0])
+        with patch("app.core.reranker.get_reranker", return_value=model):
+            kept, reranked = rerank_chunks("q", _candidates(4), top_k=2)
+        assert reranked is False and len(kept) == 2
+
+    def test_retrieval_widens_the_net_then_trims(self):
+        from app.core import rag_pipeline
+        with patch.object(rag_pipeline, "embed_query", return_value=[0.0] * 384), \
+             patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)) as search, \
+             patch.object(rag_pipeline, "rerank_chunks", side_effect=lambda q, c, k: (c[:k], True)) as rerank:
+            result = rag_pipeline.retrieve_context("q", MagicMock(), None, 4)
+        assert search.call_args.kwargs["top_k"] == 12
+        assert rerank.call_args.args[2] == 4
+        assert len(result.chunks) == 4 and result.reranked is True
+
+    def test_reranking_can_be_switched_off(self):
+        from app.core import rag_pipeline
+        settings = rag_pipeline.get_settings().model_copy(update={"enable_reranking": False})
+        with patch.object(rag_pipeline, "get_settings", return_value=settings), \
+             patch.object(rag_pipeline, "embed_query", return_value=[0.0] * 384), \
+             patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(4)) as search, \
+             patch.object(rag_pipeline, "rerank_chunks") as rerank:
+            result = rag_pipeline.retrieve_context("q", MagicMock(), None, 4)
+        assert search.call_args.kwargs["top_k"] == 4
+        rerank.assert_not_called()
+        assert result.reranked is False
+
+    def test_stream_reports_reranking_and_scores(self):
+        groq = MagicMock()
+        groq.chat.completions.create.return_value = _groq_stream(["Ok."])
+        chunks = [{**RETRIEVED[0], "rerank_score": 6.2}]
+        with patch("app.api.routes.query.retrieve_context", return_value=Retrieved(chunks, True)), \
+             patch("app.core.rag_pipeline._groq_client", return_value=groq), \
+             patch("app.core.rag_pipeline.SessionLocal"), \
+             patch("app.core.rag_pipeline.crud.create_query_history"):
+            response = client.post("/api/v1/query/stream", json={"question": "When does Falcon launch?"})
+        events = _sse_events(response.text)
+        assert events[0]["reranking_applied"] is True
+        assert events[0]["sources"][0]["rerank_score"] == 6.2
+        assert events[-1]["reranking_applied"] is True
 
 
 class TestQueryScope:
