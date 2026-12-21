@@ -23,7 +23,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
-from app.api.routes import health, ingest, query, documents
+from app.api.routes import analytics, documents, health, ingest, queries, query
 
 # ── Logging Setup ─────────────────────────────────────────────────────────────
 # Configure logging once at startup — all modules use logging.getLogger(__name__)
@@ -110,6 +110,8 @@ app.include_router(health.router, prefix=API_PREFIX, tags=["Health"])
 app.include_router(ingest.router, prefix=API_PREFIX, tags=["Ingest"])
 app.include_router(query.router,  prefix=API_PREFIX, tags=["Query"])
 app.include_router(documents.router, prefix=API_PREFIX, tags=["Documents"])
+app.include_router(queries.router, prefix=API_PREFIX, tags=["History"])
+app.include_router(analytics.router, prefix=API_PREFIX, tags=["Analytics"])
 
 
 # ── Root Redirect ─────────────────────────────────────────────────────────────

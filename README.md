@@ -176,6 +176,10 @@ DataPulse AI is ready. API docs at /docs
 | `/api/v1/documents` | GET | List all ingested documents |
 | `/api/v1/documents/{document_id}` | GET | Get a single document's metadata |
 | `/api/v1/documents/{document_id}` | DELETE | Delete a document and its vectors |
+| `/api/v1/queries` | GET | Your recent questions, answers and sources (needs `X-Client-Id`) |
+| `/api/v1/queries/{query_id}` | GET | One of your past questions |
+| `/api/v1/queries` | DELETE | Forget your history |
+| `/api/v1/analytics` | GET | Usage: totals, response times, top documents, questions per day |
 
 ---
 
@@ -275,6 +279,36 @@ data: {"done": true, "query_id": "...", "answer": "...", "response_time_seconds"
 
 If nothing relevant is found you get a normal `404` before the stream opens. If the model fails part-way, the last event is `{"error": "...", "done": true}`.
 
+### Your question history
+
+There are no accounts yet, so history is scoped by an anonymous id. The web app creates a random one per browser and sends it as `X-Client-Id` with every question. `GET /queries` only returns questions asked with the same id, and another id gets a `404` for them. When authentication arrives, a signed-in user's id takes over this role.
+
+```bash
+ID=$(uuidgen)
+curl -X POST http://localhost:8000/api/v1/query -H "X-Client-Id: $ID" \
+  -H "Content-Type: application/json" -d '{"question": "What is the leave policy?"}'
+curl http://localhost:8000/api/v1/queries -H "X-Client-Id: $ID"     # your history
+curl -X DELETE http://localhost:8000/api/v1/queries -H "X-Client-Id: $ID"  # forget it
+```
+
+Each item includes the sources exactly as they were shown, so a past answer can be displayed again with working citations.
+
+### Usage analytics
+
+`GET /api/v1/analytics` returns aggregates only, never question text:
+
+```json
+{
+  "documents": 4, "chunks": 339, "queries": 34, "queries_last_7_days": 29,
+  "avg_response_time_seconds": 2.6, "p95_response_time_seconds": 6.9,
+  "not_found_rate": 0.21, "reranked_rate": 1.0,
+  "top_documents": [{"document_id": "...", "filename": "company_handbook.txt", "citations": 12}],
+  "queries_per_day": [{"date": "2026-12-21", "queries": 29}, "..."]
+}
+```
+
+`not_found_rate` is the share of answers where the documents had no answer. It's the simplest retrieval-quality signal to watch: if it rises, retrieval is missing content that exists.
+
 ### List all documents
 
 ```bash
@@ -294,6 +328,8 @@ datapulse-ai/
 │   │   ├── health.py        # GET  /api/v1/health
 │   │   ├── ingest.py        # POST /api/v1/ingest
 │   │   ├── query.py         # POST /api/v1/query and /query/stream
+│   │   ├── queries.py       # GET/DELETE /api/v1/queries (your history)
+│   │   ├── analytics.py     # GET /api/v1/analytics
 │   │   └── documents.py     # GET / DELETE /api/v1/documents
 │   ├── core/
 │   │   ├── chunker.py       # Text splitting + PDF extraction
@@ -309,7 +345,7 @@ datapulse-ai/
 │   └── schemas/
 │       └── schemas.py       # Pydantic request/response schemas
 ├── tests/
-│   └── test_api.py          # 54 pytest tests
+│   └── test_api.py          # 66 pytest tests
 ├── alembic/                 # Database migrations
 ├── .env.example             # Config template - copy to .env
 ├── requirements.txt         # Runtime deps (used by FastAPI Cloud)
@@ -367,7 +403,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Expected: 54 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
+Expected: 66 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
 
 ---
 
@@ -426,7 +462,7 @@ The frontend is a static page on Netlify at https://datapulse-ui.netlify.app ([s
 | `v0.1.1` | pgvector vector store, document-aware chunking, FastAPI Cloud deployment |
 | `v0.2.0` | Reranking step after retrieval ✅ |
 | `v0.3.0` | Async ingestion with background task queue ✅ |
-| `v0.4.0` | Query history endpoint + basic analytics |
+| `v0.4.0` | Query history endpoint + basic analytics ✅ |
 | `v0.5.0` | Streaming LLM responses ✅ |
 | `v0.6.0` | LangGraph adaptive retrieval (Self-RAG / CRAG pattern) |
 | `v1.0.0` | Evaluation harness (RAGAS), full test coverage, stable API |

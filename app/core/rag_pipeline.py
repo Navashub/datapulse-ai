@@ -187,10 +187,12 @@ def _log_query(
     question: str,
     answer: str,
     document_ids: list[str] | None,
-    chunks_retrieved: int,
+    sources: list[SourceChunk],
+    reranked: bool,
     elapsed: float,
+    client_id: str | None,
 ) -> None:
-    """Store every query for auditability and future analytics."""
+    """Store every query for history and analytics."""
     crud.create_query_history(
         db,
         query_id=query_id,
@@ -198,8 +200,13 @@ def _log_query(
         answer=answer,
         # query_history links to one document; multi-document scopes log NULL
         document_id=document_ids[0] if document_ids and len(document_ids) == 1 else None,
-        chunks_retrieved=chunks_retrieved,
+        chunks_retrieved=len(sources),
         response_time_seconds=elapsed,
+        document_ids=document_ids,
+        sources=[s.model_dump() for s in sources],
+        model_used=get_settings().groq_model,
+        reranking_applied=reranked,
+        client_id=client_id,
     )
 
 
@@ -208,6 +215,7 @@ def run_rag_pipeline(
     db: Session,
     document_ids: list[str] | None = None,
     top_k: int | None = None,
+    client_id: str | None = None,
 ) -> QueryResponse:
     """
     Execute the full RAG pipeline: retrieve → augment → generate → log.
@@ -257,14 +265,17 @@ def run_rag_pipeline(
     query_id = str(uuid.uuid4())
     logger.info(f"RAG pipeline complete | time={elapsed:.2f}s | query_id={query_id}")
 
+    sources = to_sources(retrieved_chunks)
     _log_query(
         db,
         query_id=query_id,
         question=question,
         answer=answer,
         document_ids=document_ids,
-        chunks_retrieved=len(retrieved_chunks),
+        sources=sources,
+        reranked=reranked,
         elapsed=elapsed,
+        client_id=client_id,
     )
 
     # ── STEP 6: BUILD AND RETURN STRUCTURED RESPONSE ──────────────────────────
@@ -272,7 +283,7 @@ def run_rag_pipeline(
         query_id=query_id,
         question=question,
         answer=answer,
-        sources=to_sources(retrieved_chunks),
+        sources=sources,
         chunks_retrieved=len(retrieved_chunks),
         response_time_seconds=round(elapsed, 3),
         model_used=settings.groq_model,
@@ -293,6 +304,7 @@ def stream_rag_pipeline(
     document_ids: list[str] | None,
     start_time: float,
     reranked: bool = False,
+    client_id: str | None = None,
 ) -> Iterator[str]:
     """
     Steps 3-6 of RAG, streamed: yields SSE events as Groq generates tokens.
@@ -360,8 +372,10 @@ def stream_rag_pipeline(
                 question=question,
                 answer=answer,
                 document_ids=document_ids,
-                chunks_retrieved=len(retrieved_chunks),
+                sources=sources,
+                reranked=reranked,
                 elapsed=elapsed,
+                client_id=client_id,
             )
     except Exception as e:
         logger.error(f"Could not log streamed query: {e}", exc_info=True)
