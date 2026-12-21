@@ -215,7 +215,8 @@ Response:
       "chunk_index": 2,
       "text": "The document covers...",
       "document_id": "3f7a1b2c-...",
-      "filename": "your_document.txt"
+      "filename": "your_document.txt",
+      "score": 0.71
     }
   ],
   "chunks_retrieved": 4,
@@ -224,13 +225,17 @@ Response:
 }
 ```
 
-### Query a specific document
+### Query specific documents
+
+Pass `document_ids` to search only those documents. Leave it out to search everything.
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/query \
   -H "Content-Type: application/json" \
-  -d '{"question": "What does this say about data privacy?", "document_id": "<DOCUMENT_ID>"}'
+  -d '{"question": "Compare what these say about data privacy", "document_ids": ["<ID_1>", "<ID_2>"]}'
 ```
+
+Each source in the response includes a `score`, the cosine similarity between the question and that chunk (1 = identical meaning). The single-document form `"document_id": "<ID>"` still works.
 
 ### List all documents
 

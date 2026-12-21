@@ -94,7 +94,7 @@ def build_rag_prompt(question: str, context_chunks: list[dict]) -> str:
 def run_rag_pipeline(
     question: str,
     db: Session,
-    document_id: str | None = None,
+    document_ids: list[str] | None = None,
     top_k: int | None = None,
 ) -> QueryResponse:
     """
@@ -114,7 +114,7 @@ def run_rag_pipeline(
     Args:
         question:    The user's natural language question.
         db:          SQLAlchemy session (injected by FastAPI).
-        document_id: Optional — scope search to one document.
+        document_ids: Optional — scope search to these documents.
         top_k:       Number of chunks to retrieve (falls back to config default).
 
     Returns:
@@ -139,7 +139,7 @@ def run_rag_pipeline(
         db,
         query_embedding=query_vector,
         top_k=top_k,
-        document_id=document_id,
+        document_ids=document_ids,
     )
 
     if not retrieved_chunks:
@@ -192,7 +192,8 @@ def run_rag_pipeline(
         query_id=query_id,
         question=question,
         answer=answer,
-        document_id=document_id,
+        # query_history links to one document; multi-document scopes log NULL
+        document_id=document_ids[0] if document_ids and len(document_ids) == 1 else None,
         chunks_retrieved=len(retrieved_chunks),
         response_time_seconds=elapsed,
     )
@@ -206,6 +207,7 @@ def run_rag_pipeline(
             text=chunk["text"],
             document_id=chunk["document_id"],
             filename=chunk["filename"],
+            score=round(1 - chunk["distance"], 4),
         )
         for chunk in retrieved_chunks
     ]
