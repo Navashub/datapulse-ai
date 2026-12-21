@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     rerank_top_n: int = 12
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
+    # Hybrid search: also run Postgres full-text search and fuse its
+    # keyword_top_n best matches with the vector candidates.
+    enable_hybrid_search: bool = True
+    keyword_top_n: int = 6
+
     # Maximum number of characters per text chunk when splitting documents.
     # Smaller chunks = more precise retrieval. Larger chunks = more context per result.
     chunk_size: int = 500
