@@ -283,7 +283,7 @@ datapulse-ai/
 │   └── schemas/
 │       └── schemas.py       # Pydantic request/response schemas
 ├── tests/
-│   └── test_api.py          # 38 pytest tests
+│   └── test_api.py          # 41 pytest tests
 ├── alembic/                 # Database migrations
 ├── .env.example             # Config template - copy to .env
 ├── requirements.txt         # Runtime deps (used by FastAPI Cloud)
@@ -321,7 +321,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Expected: 38 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
+Expected: 41 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
 
 ---
 
