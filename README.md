@@ -2,7 +2,7 @@
 
 An AI-powered document intelligence API. Upload any document, ask questions in plain English, get answers grounded in your actual content - with source citations.
 
-**Live API docs:** https://datapulse-ai.fastapicloud.dev/docs
+**Live app:** https://datapulse-ui.netlify.app · **API docs:** https://datapulse-ai.fastapicloud.dev/docs
 
 ---
 
@@ -349,7 +349,7 @@ fastapi cloud env set --secret DATABASE_URL "postgresql://..."
 fastapi cloud env set --secret GROQ_API_KEY "gsk_..."
 ```
 
-The frontend is a static page on Netlify: [datapulse-ui](https://github.com/Navashub/datapulse-ui).
+The frontend is a static page on Netlify at https://datapulse-ui.netlify.app ([source](https://github.com/Navashub/datapulse-ui)).
 
 ---
 
