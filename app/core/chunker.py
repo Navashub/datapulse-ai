@@ -372,15 +372,27 @@ def chunk_by_structure(
         logger.debug("No document structure detected, falling back to recursive")
         return chunk_recursive(text, chunk_size, chunk_overlap)
 
-    # Now chunk each section, respecting size limits
+    # Pack consecutive short sections together up to chunk_size, so lines
+    # such as a table of contents ("47. Votes of joint holders of shares.")
+    # don't each become a tiny chunk that outranks real content at query time.
     chunks = []
+    buffer = ""
     for section in sections:
-        if len(section) <= chunk_size:
-            chunks.append(section)
+        if len(section) > chunk_size:
+            # Section too large — flush, then recurse within it
+            if buffer:
+                chunks.append(buffer)
+                buffer = ""
+            chunks.extend(chunk_recursive(section, chunk_size, chunk_overlap))
+        elif not buffer:
+            buffer = section
+        elif len(buffer) + 2 + len(section) <= chunk_size:
+            buffer = f"{buffer}\n\n{section}"
         else:
-            # Section too large — recurse within it
-            sub_chunks = chunk_recursive(section, chunk_size, chunk_overlap)
-            chunks.extend(sub_chunks)
+            chunks.append(buffer)
+            buffer = section
+    if buffer:
+        chunks.append(buffer)
 
     logger.debug(f"Structure-aware chunking: {len(chunks)} chunks from {len(sections)} sections")
     return chunks
