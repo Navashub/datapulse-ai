@@ -196,6 +196,33 @@ def chunk_recursive(
 
 # ── Strategy 3: Markdown-Aware Splitting ─────────────────────────────────────
 
+def _merge_heading_only_sections(sections: list[str]) -> list[str]:
+    """
+    Attach sections that contain only headings to the section after them.
+
+    "# Project Falcon\n\n## Summary\nFalcon is..." would otherwise produce
+    a chunk that is just "# Project Falcon": it matches many questions but
+    carries no information, wasting a retrieval slot.
+    """
+    merged: list[str] = []
+    carry = ""
+    for section in sections:
+        section = section.strip()
+        if not section:
+            continue
+        if all(line.lstrip().startswith("#") for line in section.splitlines() if line.strip()):
+            carry = f"{carry}\n{section}".strip()
+            continue
+        merged.append(f"{carry}\n{section}".strip() if carry else section)
+        carry = ""
+    if carry:  # trailing headings with nothing after them
+        if merged:
+            merged[-1] = f"{merged[-1]}\n{carry}"
+        else:
+            merged.append(carry)
+    return merged
+
+
 def chunk_markdown(
     text: str,
     chunk_size: int = 500,
@@ -233,7 +260,7 @@ def chunk_markdown(
     # Match any level of Markdown header (# ## ### etc.)
     # We split BEFORE the header so the header starts a new chunk
     header_pattern = re.compile(r'(?=^#{1,6}\s)', re.MULTILINE)
-    sections = header_pattern.split(text)
+    sections = _merge_heading_only_sections(header_pattern.split(text))
 
     chunks = []
     for section in sections:

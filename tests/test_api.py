@@ -489,6 +489,36 @@ class TestChunker:
             extract_text_from_file(b"data", "csv")
 
 
+class TestMarkdownHeadings:
+    """A title on its own must not become a content-free chunk."""
+
+    def test_heading_only_section_joins_the_next_section(self):
+        from app.core.chunker import chunk_markdown
+        text = "# Project Falcon\n\n## Summary\nFalcon is a support assistant.\n\n## Budget\nKES 2.4 million."
+        chunks = chunk_markdown(text, chunk_size=500, chunk_overlap=50)
+        assert chunks[0].startswith("# Project Falcon\n## Summary")
+        assert "support assistant" in chunks[0]
+        assert not any(c.strip() == "# Project Falcon" for c in chunks)
+
+    def test_trailing_heading_is_kept(self):
+        from app.core.chunker import chunk_markdown
+        chunks = chunk_markdown("## Intro\nHello there.\n\n## Appendix", chunk_size=500, chunk_overlap=50)
+        assert len(chunks) == 1
+        assert chunks[0].endswith("## Appendix")
+
+
+class TestPrompt:
+    def test_prompt_numbers_sources_and_allows_partial_answers(self):
+        from app.core.rag_pipeline import build_rag_prompt
+        prompt = build_rag_prompt(
+            "When is launch and what is the budget?",
+            [{"filename": "a.md", "text": "Budget: KES 2.4M"}, {"filename": "b.md", "text": "Owner: data team"}],
+        )
+        assert "[1] a.md" in prompt and "[2] b.md" in prompt
+        assert "answer only part of the question" in prompt
+        assert "[1]" in prompt.split("SOURCES:")[0]  # citation instruction precedes sources
+
+
 # ── Test 6: Documents Endpoint ────────────────────────────────────────────────
 
 class TestDocumentsEndpoint:
