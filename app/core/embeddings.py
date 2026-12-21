@@ -15,6 +15,7 @@ Model: BAAI/bge-small-en-v1.5
 """
 
 import logging
+from collections.abc import Callable
 from functools import lru_cache
 from fastembed import TextEmbedding
 
@@ -69,7 +70,10 @@ def embed_text(text: str) -> list[float]:
     return embeddings[0].tolist()
 
 
-def embed_batch(texts: list[str]) -> list[list[float]]:
+def embed_batch(
+    texts: list[str],
+    on_progress: Callable[[int], None] | None = None,
+) -> list[list[float]]:
     """
     Embed a list of text chunks efficiently.
 
@@ -77,7 +81,8 @@ def embed_batch(texts: list[str]) -> list[list[float]]:
     much faster than calling embed_text() in a loop.
 
     Args:
-        texts: List of text chunks to embed.
+        texts:       List of text chunks to embed.
+        on_progress: Optional callback, called with the number of chunks embedded so far.
 
     Returns:
         List of embedding vectors in the same order as input.
@@ -91,10 +96,15 @@ def embed_batch(texts: list[str]) -> list[list[float]]:
     model = get_embedding_model()
     logger.info(f"Embedding {len(texts)} chunks...")
 
-    embeddings = list(model.embed(texts, batch_size=EMBED_BATCH_SIZE))
-    logger.info(f"Embedding complete — {len(embeddings)} vectors created")
+    vectors: list[list[float]] = []
+    for vector in model.embed(texts, batch_size=EMBED_BATCH_SIZE):
+        vectors.append(vector.tolist())
+        # Report every few chunks (and at the end) so callers can show progress
+        if on_progress and (len(vectors) % 8 == 0 or len(vectors) == len(texts)):
+            on_progress(len(vectors))
+    logger.info(f"Embedding complete — {len(vectors)} vectors created")
 
-    return [e.tolist() for e in embeddings]
+    return vectors
 
 
 def embed_query(question: str) -> list[float]:

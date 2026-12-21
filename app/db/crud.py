@@ -12,7 +12,7 @@ import logging
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
 
-from app.db.models import Document, QueryHistory
+from app.db.models import Document, IngestJob, QueryHistory
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +95,22 @@ def delete_document(db: Session, doc_id: str) -> bool:
     db.commit()
     logger.info(f"Document deleted: id={doc_id}")
     return True
+
+
+# ── IngestJob Operations ──────────────────────────────────────────────────────
+
+def create_ingest_job(db: Session, *, filename: str, file_type: str) -> IngestJob:
+    """Record a new upload as a queued background job."""
+    job = IngestJob(filename=filename, file_type=file_type, status="queued")
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def get_ingest_job(db: Session, job_id: str) -> IngestJob | None:
+    """Fetch an ingest job by ID."""
+    return db.get(IngestJob, job_id)
 
 
 # ── QueryHistory Operations ───────────────────────────────────────────────────

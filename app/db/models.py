@@ -6,9 +6,10 @@ SQLAlchemy reads these at startup and Alembic uses them to
 generate migration files — so the database schema always
 stays in sync with what the code expects.
 
-Three tables:
+Four tables:
   - Document       : metadata about every file we ingest
   - DocumentChunk  : text chunks + their embeddings (pgvector)
+  - IngestJob      : progress of each upload processed in the background
   - QueryHistory   : a log of every question asked + the answer given
 """
 
@@ -151,6 +152,45 @@ class DocumentChunk(Base):
 
     def __repr__(self) -> str:
         return f"<DocumentChunk id={self.id!r}>"
+
+
+class IngestJob(Base):
+    """
+    Tracks one upload while it is processed in the background.
+
+    POST /ingest creates a job and returns immediately; a background task
+    moves it through extracting → chunking → embedding → storing, updating
+    `updated_at` as a heartbeat. Clients poll GET /ingest/{job_id}.
+    """
+
+    __tablename__ = "ingest_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_type: Mapped[str] = mapped_column(String(10), nullable=False)
+
+    # queued | processing | done | failed
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="queued", index=True)
+    # extracting | chunking | embedding | storing (while processing)
+    stage: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
+    chunks_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    chunks_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    # Set when the job succeeds; cleared if the document is later deleted
+    document_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    def __repr__(self) -> str:
+        return f"<IngestJob id={self.id!r} status={self.status!r}>"
 
 
 class QueryHistory(Base):
