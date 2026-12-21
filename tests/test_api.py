@@ -729,3 +729,133 @@ class TestDocumentsEndpoint:
             response = client.get(f"/api/v1/documents/{fake_id}")
 
         assert response.status_code == 404
+
+
+# ── History & analytics ───────────────────────────────────────────────────────
+
+CLIENT = {"X-Client-Id": "0f8e6c2a-5d1b-4c3e-9a7f-2b6d4e8c1a90"}
+
+
+def _history_row(**overrides):
+    from datetime import datetime, timezone
+    row = MagicMock()
+    row.id = "q-1"
+    row.question = "When does Falcon launch?"
+    row.answer = "On 14 March [1]."
+    row.sources = [{"chunk_index": 0, "text": "Launch: 14 March", "document_id": "d1",
+                    "filename": "falcon.md", "score": 0.8, "rerank_score": 5.1}]
+    row.document_ids = ["d1"]
+    row.chunks_retrieved = 1
+    row.response_time_seconds = 1.2
+    row.model_used = "openai/gpt-oss-120b"
+    row.reranking_applied = True
+    row.created_at = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    for k, v in overrides.items():
+        setattr(row, k, v)
+    return row
+
+
+class TestQueryHistory:
+    """GET/DELETE /queries only ever touch the caller's own history."""
+
+    def test_lists_only_the_callers_queries(self):
+        with patch("app.api.routes.queries.crud.list_client_queries", return_value=(1, [_history_row()])) as lst:
+            response = client.get("/api/v1/queries?limit=5&offset=10", headers=CLIENT)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 1
+        assert body["items"][0]["query_id"] == "q-1"
+        assert body["items"][0]["sources"][0]["rerank_score"] == 5.1
+        assert lst.call_args.args[1] == CLIENT["X-Client-Id"]
+        assert lst.call_args.kwargs == {"limit": 5, "offset": 10}
+
+    def test_older_rows_without_details_still_serialise(self):
+        old = _history_row(sources=None, document_ids=None, model_used=None, reranking_applied=None)
+        with patch("app.api.routes.queries.crud.list_client_queries", return_value=(1, [old])):
+            item = client.get("/api/v1/queries", headers=CLIENT).json()["items"][0]
+        assert item["sources"] == [] and item["model_used"] is None
+
+    def test_client_id_is_required(self):
+        assert client.get("/api/v1/queries").status_code == 422
+
+    def test_malformed_client_id_is_rejected(self):
+        response = client.get("/api/v1/queries", headers={"X-Client-Id": "not valid!"})
+        assert response.status_code == 422
+
+    def test_limit_is_capped(self):
+        assert client.get("/api/v1/queries?limit=500", headers=CLIENT).status_code == 422
+
+    def test_someone_elses_query_is_not_found(self):
+        with patch("app.api.routes.queries.crud.get_client_query", return_value=None) as get:
+            response = client.get("/api/v1/queries/q-1", headers=CLIENT)
+        assert response.status_code == 404
+        assert get.call_args.args[1:] == (CLIENT["X-Client-Id"], "q-1")
+
+    def test_clear_history(self):
+        with patch("app.api.routes.queries.crud.delete_client_queries", return_value=3) as clear:
+            response = client.delete("/api/v1/queries", headers=CLIENT)
+        assert response.status_code == 204
+        assert clear.call_args.args[1] == CLIENT["X-Client-Id"]
+
+    def test_query_logs_the_client_id(self):
+        mock_response = MagicMock()
+        mock_response.model_dump.return_value = {
+            "query_id": "q", "question": "Hi there", "answer": "...", "sources": [],
+            "chunks_retrieved": 0, "response_time_seconds": 0.1, "model_used": "m",
+        }
+        with patch("app.api.routes.query.run_rag_pipeline", return_value=mock_response) as run:
+            client.post("/api/v1/query", json={"question": "Hi there"}, headers=CLIENT)
+        assert run.call_args.kwargs["client_id"] == CLIENT["X-Client-Id"]
+
+    def test_stream_logs_sources_and_client_id(self):
+        groq = MagicMock()
+        groq.chat.completions.create.return_value = _groq_stream(["Ok."])
+        with patch("app.api.routes.query.retrieve_context", return_value=Retrieved(RETRIEVED, True)), \
+             patch("app.core.rag_pipeline._groq_client", return_value=groq), \
+             patch("app.core.rag_pipeline.SessionLocal"), \
+             patch("app.core.rag_pipeline.crud.create_query_history") as log:
+            client.post("/api/v1/query/stream", json={"question": "When does Falcon launch?",
+                                                       "document_ids": ["doc-1"]}, headers=CLIENT)
+        kw = log.call_args.kwargs
+        assert kw["client_id"] == CLIENT["X-Client-Id"]
+        assert kw["document_ids"] == ["doc-1"]
+        assert kw["sources"][0]["filename"] == "falcon.md"
+        assert kw["reranking_applied"] is True
+
+
+class TestAnalytics:
+    """GET /analytics returns aggregates only."""
+
+    def test_returns_aggregates(self):
+        from datetime import date
+        stats = {
+            "documents": 4, "chunks": 339, "queries": 12, "queries_last_7_days": 9,
+            "avg_response_time_seconds": 1.4, "p95_response_time_seconds": 3.2,
+            "not_found_rate": 0.25, "reranked_rate": 0.5,
+            "top_documents": [{"document_id": "d1", "filename": "handbook.txt", "citations": 5}],
+            "queries_per_day": [{"date": date(2026, 12, 21), "queries": 9}],
+        }
+        with patch("app.api.routes.analytics.crud.get_analytics", return_value=stats):
+            response = client.get("/api/v1/analytics")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["top_documents"][0]["filename"] == "handbook.txt"
+        assert body["queries_per_day"][0] == {"date": "2026-12-21", "queries": 9}
+        assert "question" not in response.text
+
+    def test_empty_service(self):
+        stats = {
+            "documents": 0, "chunks": 0, "queries": 0, "queries_last_7_days": 0,
+            "avg_response_time_seconds": None, "p95_response_time_seconds": None,
+            "not_found_rate": None, "reranked_rate": None, "top_documents": [], "queries_per_day": [],
+        }
+        with patch("app.api.routes.analytics.crud.get_analytics", return_value=stats):
+            assert client.get("/api/v1/analytics").status_code == 200
+
+    def test_daily_counts_fill_missing_days(self):
+        from datetime import date
+        from app.db.crud import fill_daily_counts
+        days = fill_daily_counts({date(2026, 12, 19): 3, date(2026, 12, 21): 1}, today=date(2026, 12, 21))
+        assert len(days) == 7
+        assert days[0]["date"] == date(2026, 12, 15)
+        assert [d["queries"] for d in days] == [0, 0, 0, 0, 3, 0, 1]

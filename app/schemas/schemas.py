@@ -11,7 +11,7 @@ internal IDs in requests, and never returns raw DB objects directly.
 """
 
 from pydantic import BaseModel, Field
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 
@@ -170,3 +170,61 @@ class ErrorResponse(BaseModel):
     """
     error: str
     detail: str | None = None
+
+# ── History & analytics ───────────────────────────────────────────────────────
+
+class QueryHistoryItem(BaseModel):
+    """One past question and its answer, as it was shown at the time."""
+    query_id: str
+    question: str
+    answer: str
+    sources: list[SourceChunk] = Field(
+        default_factory=list,
+        description="Sources shown with the answer (empty for queries logged before history existed)",
+    )
+    document_ids: list[str] | None = Field(
+        default=None, description="Documents the question was scoped to; null means all documents"
+    )
+    chunks_retrieved: int
+    response_time_seconds: float | None
+    model_used: str | None
+    reranking_applied: bool | None
+    created_at: datetime
+
+
+class QueryHistoryList(BaseModel):
+    """A page of the caller's own history, newest first."""
+    total: int
+    items: list[QueryHistoryItem]
+
+
+class DailyQueries(BaseModel):
+    date: date
+    queries: int
+
+
+class TopDocument(BaseModel):
+    document_id: str
+    filename: str
+    citations: int = Field(description="How many answers used this document as a source")
+
+
+class AnalyticsResponse(BaseModel):
+    """
+    Usage across the whole service. Aggregates only — no question text —
+    so this is safe to expose without authentication.
+    """
+    documents: int
+    chunks: int
+    queries: int
+    queries_last_7_days: int
+    avg_response_time_seconds: float | None
+    p95_response_time_seconds: float | None
+    not_found_rate: float | None = Field(
+        description="Share of answers that said the documents did not contain an answer (0-1)"
+    )
+    reranked_rate: float | None = Field(
+        description="Share of logged answers whose sources were reranked (0-1)"
+    )
+    top_documents: list[TopDocument]
+    queries_per_day: list[DailyQueries] = Field(description="Last 7 days, oldest first, UTC")

@@ -24,9 +24,11 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Boolean,
     func,
 )
 from pgvector.sqlalchemy import Vector
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -233,11 +235,27 @@ class QueryHistory(Base):
     # Latency tracking is the first step toward performance optimisation.
     response_time_seconds: Mapped[float] = mapped_column(Float, nullable=True)
 
+    # Anonymous browser id (X-Client-Id header). Until accounts exist, this
+    # is what scopes "your history": each browser only sees its own questions.
+    client_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+
+    # Every document the question was scoped to (NULL = all documents).
+    # document_id above only holds a single-document scope.
+    document_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+
+    # The sources shown with the answer, as SourceChunk dicts, so a past
+    # answer can be shown again exactly as it was, citations included.
+    sources: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
+
+    model_used: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    reranking_applied: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
     # Auto-set timestamp on insert
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
+        index=True,
     )
 
     # Many-to-one: each query belongs to at most one document

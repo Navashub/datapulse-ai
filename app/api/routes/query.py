@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.api.deps import optional_client_id
 from app.core.rag_pipeline import retrieve_context, run_rag_pipeline, stream_rag_pipeline
 from app.db.database import get_db
 from app.schemas.schemas import QueryRequest, QueryResponse
@@ -37,6 +38,7 @@ router = APIRouter()
 async def query_documents(
     request: QueryRequest,
     db: Session = Depends(get_db),
+    client_id: str | None = Depends(optional_client_id),
 ) -> QueryResponse:
     """
     Run the RAG pipeline for a user question.
@@ -71,6 +73,7 @@ async def query_documents(
             db=db,
             document_ids=request.scope(),
             top_k=request.top_k,
+            client_id=client_id,
         )
         # If the pipeline returns a Pydantic model (or a mock with
         # `model_dump()`), convert it to a plain dict so FastAPI's
@@ -117,6 +120,7 @@ async def query_documents(
 def query_documents_stream(
     request: QueryRequest,
     db: Session = Depends(get_db),
+    client_id: str | None = Depends(optional_client_id),
 ) -> StreamingResponse:
     """
     Stream a RAG answer as Server-Sent Events.
@@ -151,7 +155,7 @@ def query_documents_stream(
 
     return StreamingResponse(
         stream_rag_pipeline(
-            request.question, retrieved_chunks, request.scope(), start_time, reranked
+            request.question, retrieved_chunks, request.scope(), start_time, reranked, client_id
         ),
         media_type="text/event-stream",
         headers={
