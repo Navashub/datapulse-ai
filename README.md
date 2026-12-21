@@ -2,7 +2,7 @@
 
 An AI-powered document intelligence API. Upload any document, ask questions in plain English, get answers grounded in your actual content - with source citations.
 
-**Live API docs:** __LIVE_URL__/docs
+**Live API docs:** https://datapulse-ai.fastapicloud.dev/docs
 
 ---
 
