@@ -67,26 +67,31 @@ def build_rag_prompt(question: str, context_chunks: list[dict]) -> str:
     context_parts = []
     for i, chunk in enumerate(context_chunks, start=1):
         context_parts.append(
-            f"[Source {i} — {chunk['filename']}]\n{chunk['text']}"
+            f"[{i}] {chunk['filename']}\n{chunk['text']}"
         )
 
     context_text = "\n\n".join(context_parts)
 
     # The system-style instruction is baked into the user prompt here
     # to keep the request a simple single-turn prompt
-    prompt = f"""You are a helpful document assistant. Answer the user's question 
-    using ONLY the context provided below. Do not use outside knowledge.
+    prompt = f"""You are a helpful document assistant. Answer the user's question using ONLY the
+numbered sources below. Do not use outside knowledge.
 
-    If the context does not contain enough information to answer the question, 
-    say: "I could not find a clear answer in the provided documents."
+Rules:
+- Cite the sources you use inline with their number in square brackets, like [1] or [2][3].
+- If the sources answer only part of the question, answer that part and say plainly
+  which part the documents do not cover.
+- If none of the sources are relevant, reply exactly:
+  "I could not find a clear answer in the provided documents."
+- Be concise. Use short paragraphs or bullet points where they help.
 
-    CONTEXT:
-    {context_text}
+SOURCES:
+{context_text}
 
-    QUESTION:
-    {question}
+QUESTION:
+{question}
 
-    ANSWER:"""
+ANSWER:"""
 
     return prompt
 

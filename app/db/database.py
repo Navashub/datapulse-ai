@@ -11,23 +11,59 @@ Key concepts for students:
                 and guarantees the session is closed when the request ends.
 """
 
+import logging
+import time
+from typing import Generator
+
+import psycopg2
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
-from typing import Generator
 
 from app.config import get_settings
 
-# ── Engine ────────────────────────────────────────────────────────────────────
-# The engine manages a connection pool to PostgreSQL.
-# pool_pre_ping=True tests connections before using them — this silently
-# recovers from situations where PostgreSQL restarted while our app was running.
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
+# ── Connections ───────────────────────────────────────────────────────────────
+# Neon suspends idle databases. The first connection after a suspend is
+# sometimes dropped while the compute wakes up ("server closed the connection
+# unexpectedly"), so a new connection is only handed to the pool once a test
+# query succeeds, retrying a few times first.
+CONNECT_ATTEMPTS = 4
+
+
+def _connect() -> "psycopg2.extensions.connection":
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        try:
+            conn = psycopg2.connect(
+                settings.database_url,
+                sslmode="require",           # Neon requires SSL
+                connect_timeout=10,
+                # TCP keepalives stop idle pooled connections dying silently
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=3,
+            )
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            conn.rollback()
+            return conn
+        except psycopg2.OperationalError as e:
+            if attempt == CONNECT_ATTEMPTS:
+                raise
+            logger.warning(f"DB connect attempt {attempt} failed ({str(e).strip()[:80]}); retrying")
+            time.sleep(attempt)
+
+
+# ── Engine ────────────────────────────────────────────────────────────────────
+# The engine manages a connection pool to PostgreSQL.
 engine = create_engine(
-    settings.database_url,
-    pool_pre_ping=True,          # Detects stale connections — critical for Neon's auto-suspend
+    "postgresql+psycopg2://",
+    creator=_connect,
+    pool_pre_ping=True,          # Detects stale connections before each checkout
     pool_recycle=300,            # Recycle connections every 5 min — Neon times out idle connections
-    connect_args={"sslmode": "require"},  # Neon requires SSL
+    use_native_hstore=False,     # Skip the hstore lookup on connect; we don't use hstore
     echo=settings.debug,
 )
 

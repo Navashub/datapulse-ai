@@ -157,55 +157,164 @@ class TestIngestValidation:
         assert response.status_code == 422
 
 
-# ── Test 3: Ingest Happy Path (mocked) ───────────────────────────────────────
+# ── Test 3: Background Ingestion (mocked) ────────────────────────────────────
 
-class TestIngestHappyPath:
+def make_job(**overrides):
+    """A fake IngestJob row."""
+    from datetime import datetime, timezone
+    job = MagicMock()
+    job.id = str(uuid.uuid4())
+    job.filename = "test_document.txt"
+    job.file_type = "text"
+    job.status = "queued"
+    job.stage = None
+    job.chunks_total = None
+    job.chunks_done = 0
+    job.document_id = None
+    job.error_message = None
+    job.created_at = datetime.now(timezone.utc)
+    job.updated_at = datetime.now(timezone.utc)
+    job.completed_at = None
+    for key, value in overrides.items():
+        setattr(job, key, value)
+    return job
+
+
+class TestIngestJobs:
     """
-    Test successful ingestion with all external calls mocked out.
-
-    We mock:
-      - embed_batch      → skips FastEmbed model calls
-      - store_chunks     → skips pgvector writes
-      - create_document  → skips PostgreSQL writes
-      - get_db           → skips real DB session
+    POST /ingest returns 202 with a job at once; the work runs in a
+    background task. The job runner and DB writes are mocked here.
     """
 
-    def test_ingest_text_file_returns_201(self, sample_text_file, mock_document):
-        """Successful ingestion must return HTTP 201 Created."""
+    def test_upload_returns_202_with_job(self, sample_text_file):
         filename, content, content_type = sample_text_file
+        job = make_job()
 
         with (
-            patch("app.api.routes.ingest.embed_batch", return_value=[[0.1] * 384] * 3),
-            patch("app.api.routes.ingest.store_chunks", return_value=3),
-            patch("app.api.routes.ingest.create_document", return_value=mock_document),
-            patch("app.db.database.get_db", return_value=MagicMock()),
+            patch("app.api.routes.ingest.create_ingest_job", return_value=job),
+            patch("app.api.routes.ingest.run_ingest_job") as run_job,
         ):
             response = client.post(
                 "/api/v1/ingest",
                 files={"file": (filename, io.BytesIO(content), content_type)},
             )
 
-        assert response.status_code == 201
-
-    def test_ingest_response_contains_document_id(self, sample_text_file, mock_document):
-        """Response must include a document_id for future queries."""
-        filename, content, content_type = sample_text_file
-
-        with (
-            patch("app.api.routes.ingest.embed_batch", return_value=[[0.1] * 384] * 3),
-            patch("app.api.routes.ingest.store_chunks", return_value=3),
-            patch("app.api.routes.ingest.create_document", return_value=mock_document),
-            patch("app.db.database.get_db", return_value=MagicMock()),
-        ):
-            response = client.post(
-                "/api/v1/ingest",
-                files={"file": (filename, io.BytesIO(content), content_type)},
-            )
-
+        assert response.status_code == 202
         data = response.json()
-        assert "document_id" in data
-        assert "chunk_count" in data
-        assert "message" in data
+        assert data["job_id"] == job.id
+        assert data["status"] == "queued"
+        assert data["progress"] == 0.0
+        # The background task received the file bytes and detected type
+        run_job.assert_called_once_with(job.id, content, filename, "text")
+
+    def test_upload_detects_markdown_case_insensitively(self):
+        job = make_job(file_type="markdown")
+        with (
+            patch("app.api.routes.ingest.create_ingest_job", return_value=job) as create,
+            patch("app.api.routes.ingest.run_ingest_job"),
+        ):
+            client.post("/api/v1/ingest", files={"file": ("NOTES.MD", io.BytesIO(b"# Hi"), "text/markdown")})
+        assert create.call_args.kwargs["file_type"] == "markdown"
+
+    def test_upload_rejects_oversized_file(self):
+        big = io.BytesIO(b"x" * (10 * 1024 * 1024 + 1))
+        response = client.post("/api/v1/ingest", files={"file": ("big.txt", big, "text/plain")})
+        assert response.status_code == 413
+
+    def test_status_unknown_job_returns_404(self):
+        with patch("app.api.routes.ingest.get_ingest_job", return_value=None):
+            response = client.get("/api/v1/ingest/does-not-exist")
+        assert response.status_code == 404
+
+    def test_status_reports_embedding_progress(self):
+        job = make_job(status="processing", stage="embedding", chunks_total=100, chunks_done=50)
+        with patch("app.api.routes.ingest.get_ingest_job", return_value=job):
+            data = client.get(f"/api/v1/ingest/{job.id}").json()
+        assert data["stage"] == "embedding"
+        assert data["chunks_done"] == 50
+        assert 0.5 < data["progress"] < 0.6
+
+
+class TestIngestionRunner:
+    """Unit tests for app.core.ingestion with the database mocked."""
+
+    def test_progress_weights(self):
+        from app.core.ingestion import job_progress
+        assert job_progress(make_job(status="queued")) == 0.0
+        assert job_progress(make_job(status="processing", stage="extracting")) < 0.1
+        assert job_progress(make_job(status="processing", stage="embedding", chunks_total=10, chunks_done=10)) == 0.95
+        assert job_progress(make_job(status="done")) == 1.0
+        assert job_progress(make_job(status="failed")) == 0.0
+
+    def test_stale_job_is_marked_failed(self):
+        from datetime import datetime, timedelta, timezone
+        from app.core.ingestion import mark_if_stale
+        job = make_job(status="processing", updated_at=datetime.now(timezone.utc) - timedelta(minutes=10))
+        mark_if_stale(MagicMock(), job)
+        assert job.status == "failed"
+        assert "interrupted" in job.error_message
+
+    def test_recent_job_is_left_alone(self):
+        from app.core.ingestion import mark_if_stale
+        job = make_job(status="processing")
+        mark_if_stale(MagicMock(), job)
+        assert job.status == "processing"
+
+    def test_successful_run_marks_job_done(self):
+        from app.core import ingestion
+        job = make_job()
+        db = MagicMock()
+        db.get.return_value = job
+
+        with (
+            patch.object(ingestion, "SessionLocal", return_value=db),
+            patch.object(ingestion, "extract_text_from_file", return_value="Some text " * 50),
+            patch.object(ingestion, "chunk_document", return_value=["a", "b", "c"]),
+            patch.object(ingestion, "embed_batch", return_value=[[0.1] * 384] * 3),
+            patch.object(ingestion, "store_chunks") as store,
+            patch.object(ingestion, "create_document") as create_doc,
+        ):
+            ingestion.run_ingest_job(job.id, b"bytes", "test.txt", "text")
+
+        assert job.status == "done"
+        assert job.document_id is not None
+        assert job.chunks_total == 3
+        assert store.call_args.kwargs["document_id"] == job.document_id
+        assert create_doc.call_args.kwargs["chunk_count"] == 3
+        db.close.assert_called_once()
+
+    def test_unreadable_file_marks_job_failed_with_reason(self):
+        from app.core import ingestion
+        job = make_job()
+        db = MagicMock()
+        db.get.return_value = job
+
+        with (
+            patch.object(ingestion, "SessionLocal", return_value=db),
+            patch.object(ingestion, "extract_text_from_file", side_effect=ValueError("Could not read PDF")),
+        ):
+            ingestion.run_ingest_job(job.id, b"bytes", "bad.pdf", "pdf")
+
+        assert job.status == "failed"
+        assert job.error_message == "Could not read PDF"
+        db.rollback.assert_called_once()
+
+    def test_unexpected_error_is_not_leaked(self):
+        from app.core import ingestion
+        job = make_job()
+        db = MagicMock()
+        db.get.return_value = job
+
+        with (
+            patch.object(ingestion, "SessionLocal", return_value=db),
+            patch.object(ingestion, "extract_text_from_file", return_value="text"),
+            patch.object(ingestion, "chunk_document", return_value=["a"]),
+            patch.object(ingestion, "embed_batch", side_effect=RuntimeError("onnx exploded at 0x1234")),
+        ):
+            ingestion.run_ingest_job(job.id, b"bytes", "a.txt", "text")
+
+        assert job.status == "failed"
+        assert "0x1234" not in job.error_message
 
 
 # ── Test 4: Query Validation ──────────────────────────────────────────────────
@@ -378,6 +487,36 @@ class TestChunker:
 
         with pytest.raises(ValueError, match="Unsupported file type"):
             extract_text_from_file(b"data", "csv")
+
+
+class TestMarkdownHeadings:
+    """A title on its own must not become a content-free chunk."""
+
+    def test_heading_only_section_joins_the_next_section(self):
+        from app.core.chunker import chunk_markdown
+        text = "# Project Falcon\n\n## Summary\nFalcon is a support assistant.\n\n## Budget\nKES 2.4 million."
+        chunks = chunk_markdown(text, chunk_size=500, chunk_overlap=50)
+        assert chunks[0].startswith("# Project Falcon\n## Summary")
+        assert "support assistant" in chunks[0]
+        assert not any(c.strip() == "# Project Falcon" for c in chunks)
+
+    def test_trailing_heading_is_kept(self):
+        from app.core.chunker import chunk_markdown
+        chunks = chunk_markdown("## Intro\nHello there.\n\n## Appendix", chunk_size=500, chunk_overlap=50)
+        assert len(chunks) == 1
+        assert chunks[0].endswith("## Appendix")
+
+
+class TestPrompt:
+    def test_prompt_numbers_sources_and_allows_partial_answers(self):
+        from app.core.rag_pipeline import build_rag_prompt
+        prompt = build_rag_prompt(
+            "When is launch and what is the budget?",
+            [{"filename": "a.md", "text": "Budget: KES 2.4M"}, {"filename": "b.md", "text": "Owner: data team"}],
+        )
+        assert "[1] a.md" in prompt and "[2] b.md" in prompt
+        assert "answer only part of the question" in prompt
+        assert "[1]" in prompt.split("SOURCES:")[0]  # citation instruction precedes sources
 
 
 # ── Test 6: Documents Endpoint ────────────────────────────────────────────────

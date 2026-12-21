@@ -12,6 +12,7 @@ internal IDs in requests, and never returns raw DB objects directly.
 
 from pydantic import BaseModel, Field
 from datetime import datetime
+from typing import Literal
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
@@ -26,22 +27,26 @@ class HealthResponse(BaseModel):
 
 # ── Document Ingest ───────────────────────────────────────────────────────────
 
-class IngestResponse(BaseModel):
+class IngestJobResponse(BaseModel):
     """
-    Response returned after successfully ingesting a document.
+    Status of a background ingestion job.
 
-    Tells the caller everything that happened during ingestion:
-    how many chunks were created, which document ID to use for
-    future queries, etc.
+    Returned by POST /ingest (202, status "queued") and by
+    GET /ingest/{job_id}, which clients poll until status is
+    "done" (document_id is set) or "failed" (error explains why).
     """
-    document_id: str
+    job_id: str
     filename: str
     file_type: str
-    char_count: int
-    chunk_count: int
-    message: str
-
-    model_config = {"from_attributes": True}  # Allows building from ORM objects
+    status: Literal["queued", "processing", "done", "failed"]
+    stage: Literal["extracting", "chunking", "embedding", "storing"] | None = None
+    progress: float = Field(description="Overall progress from 0 to 1")
+    chunks_total: int | None = None
+    chunks_done: int = 0
+    document_id: str | None = None
+    error: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
 
 
 # ── Document Listing ──────────────────────────────────────────────────────────

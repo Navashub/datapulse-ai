@@ -167,7 +167,8 @@ DataPulse AI is ready. API docs at /docs
 | Endpoint | Method | Description |
 |---|---|---|
 | `/api/v1/health` | GET | Service health check |
-| `/api/v1/ingest` | POST | Upload and ingest a document |
+| `/api/v1/ingest` | POST | Upload a document; returns `202` with a background job |
+| `/api/v1/ingest/{job_id}` | GET | Poll an upload's status and progress |
 | `/api/v1/query` | POST | Ask a question against ingested documents |
 | `/api/v1/documents` | GET | List all ingested documents |
 | `/api/v1/documents/{document_id}` | GET | Get a single document's metadata |
@@ -177,24 +178,36 @@ DataPulse AI is ready. API docs at /docs
 
 ## Usage Examples
 
-### Ingest a document
+### Upload a document
+
+Uploads are processed in the background. `POST /ingest` validates the file and returns `202 Accepted` with a job straight away:
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/ingest \
   -F "file=@your_document.txt"
 ```
 
-Response:
 ```json
 {
-  "document_id": "3f7a1b2c-...",
+  "job_id": "5c1e…",
   "filename": "your_document.txt",
-  "file_type": "text",
-  "char_count": 4821,
-  "chunk_count": 12,
-  "message": "Successfully ingested 'your_document.txt' - 12 chunks ready for querying."
+  "status": "queued",
+  "stage": null,
+  "progress": 0.0,
+  "chunks_total": null,
+  "chunks_done": 0,
+  "document_id": null,
+  "error": null
 }
 ```
+
+Poll the job until `status` is `done` (then `document_id` is set) or `failed` (then `error` says why):
+
+```bash
+curl http://localhost:8000/api/v1/ingest/<JOB_ID>
+```
+
+While it runs, `stage` moves through `extracting → chunking → embedding → storing`, and `chunks_done / chunks_total` tracks embedding, the slowest step. The document and its chunks are written in one transaction at the end, so a failed upload never leaves a half-ingested document. If the server restarts mid-job, the job is reported as failed after 5 minutes without progress.
 
 ### Ask a question
 
@@ -261,6 +274,7 @@ datapulse-ai/
 │   │   ├── chunker.py       # Text splitting + PDF extraction
 │   │   ├── embeddings.py    # FastEmbed embedding calls
 │   │   ├── vector_store.py  # pgvector store + similarity search
+│   │   ├── ingestion.py     # Background upload jobs (extract → chunk → embed → store)
 │   │   └── rag_pipeline.py  # Full RAG flow - retrieve → augment → generate
 │   ├── db/
 │   │   ├── database.py      # SQLAlchemy engine + session factory
@@ -269,7 +283,7 @@ datapulse-ai/
 │   └── schemas/
 │       └── schemas.py       # Pydantic request/response schemas
 ├── tests/
-│   └── test_api.py          # 23 pytest tests
+│   └── test_api.py          # 41 pytest tests
 ├── alembic/                 # Database migrations
 ├── .env.example             # Config template - copy to .env
 ├── requirements.txt         # Runtime deps (used by FastAPI Cloud)
@@ -307,7 +321,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Expected: 23 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
+Expected: 41 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
 
 ---
 
