@@ -16,6 +16,7 @@ PATTERN — Application Factory:
 
 import logging
 import sys
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,6 +40,22 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+# ── Lifespan ──────────────────────────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Runs once at startup (before yield) and once at shutdown (after)."""
+    logger.info("=" * 60)
+    logger.info(f"  {settings.app_name} v{settings.app_version}")
+    logger.info(f"  LLM (Groq)    : {settings.groq_model}")
+    logger.info(f"  Vector store  : PostgreSQL + pgvector")
+    logger.info(f"  Chunking      : {settings.chunking_strategy}")
+    logger.info(f"  Debug mode    : {settings.debug}")
+    logger.info("=" * 60)
+    logger.info("DataPulse AI is ready. API docs at /docs")
+    yield
+    logger.info("DataPulse AI shutting down. Goodbye.")
+
+
 # ── App Instance ──────────────────────────────────────────────────────────────
 app = FastAPI(
     title=settings.app_name,
@@ -46,10 +63,11 @@ app = FastAPI(
     description=(
         "AI-powered document intelligence API. "
         "Ingest documents, then ask questions about them in plain English. "
-        "Powered by local Ollama models and ChromaDB vector search."
+        "Powered by FastEmbed embeddings, pgvector search and Groq-hosted LLMs."
     ),
     docs_url="/docs",       # Swagger UI at /docs
     redoc_url="/redoc",     # ReDoc UI at /redoc
+    lifespan=lifespan,
 )
 
 
@@ -64,34 +82,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-# ── Lifecycle Events ──────────────────────────────────────────────────────────
-@app.on_event("startup")
-async def startup_event() -> None:
-    """
-    Runs once when the server starts.
-
-    Good place to:
-      - Validate that required services are reachable (Ollama, DB)
-      - Pre-warm connections
-      - Log startup confirmation
-    """
-    logger.info("=" * 60)
-    logger.info(f"  {settings.app_name} v{settings.app_version}")
-    logger.info(f"  Ollama URL    : {settings.ollama_base_url}")
-    logger.info(f"  Chat model    : {settings.ollama_chat_model}")
-    logger.info(f"  Embed model   : {settings.ollama_embedding_model}")
-    logger.info(f"  ChromaDB path : {settings.chroma_persist_directory}")
-    logger.info(f"  Debug mode    : {settings.debug}")
-    logger.info("=" * 60)
-    logger.info("DataPulse AI is ready. Visit http://localhost:8000/docs")
-
-
-@app.on_event("shutdown")
-async def shutdown_event() -> None:
-    """Runs once when the server shuts down — good place to flush logs."""
-    logger.info("DataPulse AI shutting down. Goodbye.")
 
 
 # ── Router Registration ───────────────────────────────────────────────────────

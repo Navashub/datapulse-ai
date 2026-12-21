@@ -15,7 +15,7 @@ TESTING STRATEGY:
     6. Full RAG flow         — ingest then query end-to-end
 
   We use pytest fixtures to share setup across tests and
-  unittest.mock to isolate external dependencies (Ollama, ChromaDB)
+  unittest.mock to isolate external dependencies (Groq, PostgreSQL, FastEmbed)
   so tests pass without those services running.
 """
 
@@ -49,7 +49,7 @@ def sample_text_file() -> tuple[str, bytes, str]:
         "It allows users to ingest documents and ask questions about them. "
         "The system uses RAG (Retrieval Augmented Generation) to ground answers "
         "in the actual document content rather than LLM training data. "
-        "ChromaDB stores the vector embeddings. Ollama runs the local AI models. "
+        "pgvector stores the vector embeddings. Groq serves the language model. "
         "PostgreSQL stores document metadata and query history."
     )
     return ("test_document.txt", content.encode("utf-8"), "text/plain")
@@ -77,7 +77,7 @@ def mock_document():
     doc.file_type = "text"
     doc.char_count = 500
     doc.chunk_count = 3
-    doc.chroma_collection = "datapulse_documents"
+    doc.vector_store = "pgvector"
     return doc
 
 
@@ -86,7 +86,7 @@ def mock_document():
 class TestHealthEndpoint:
     """
     Health check tests — these should ALWAYS pass regardless of
-    whether Ollama, ChromaDB, or PostgreSQL are running.
+    whether Groq or PostgreSQL are reachable.
     """
 
     def test_health_returns_200(self):
@@ -119,7 +119,7 @@ class TestHealthEndpoint:
 
 class TestIngestValidation:
     """
-    Test that bad inputs are rejected BEFORE hitting Ollama or ChromaDB.
+    Test that bad inputs are rejected BEFORE hitting the embedding model or database.
     These tests do not need any external services running.
     """
 
@@ -164,8 +164,8 @@ class TestIngestHappyPath:
     Test successful ingestion with all external calls mocked out.
 
     We mock:
-      - embed_batch      → skips Ollama embedding calls
-      - store_chunks     → skips ChromaDB writes
+      - embed_batch      → skips FastEmbed model calls
+      - store_chunks     → skips pgvector writes
       - create_document  → skips PostgreSQL writes
       - get_db           → skips real DB session
     """
@@ -175,10 +175,8 @@ class TestIngestHappyPath:
         filename, content, content_type = sample_text_file
 
         with (
-            patch("app.api.routes.ingest.embed_batch", return_value=[[0.1] * 768] * 3),
+            patch("app.api.routes.ingest.embed_batch", return_value=[[0.1] * 384] * 3),
             patch("app.api.routes.ingest.store_chunks", return_value=3),
-            patch("app.api.routes.ingest.get_chroma_client", return_value=MagicMock()),
-            patch("app.api.routes.ingest.get_or_create_collection", return_value=MagicMock()),
             patch("app.api.routes.ingest.create_document", return_value=mock_document),
             patch("app.db.database.get_db", return_value=MagicMock()),
         ):
@@ -194,10 +192,8 @@ class TestIngestHappyPath:
         filename, content, content_type = sample_text_file
 
         with (
-            patch("app.api.routes.ingest.embed_batch", return_value=[[0.1] * 768] * 3),
+            patch("app.api.routes.ingest.embed_batch", return_value=[[0.1] * 384] * 3),
             patch("app.api.routes.ingest.store_chunks", return_value=3),
-            patch("app.api.routes.ingest.get_chroma_client", return_value=MagicMock()),
-            patch("app.api.routes.ingest.get_or_create_collection", return_value=MagicMock()),
             patch("app.api.routes.ingest.create_document", return_value=mock_document),
             patch("app.db.database.get_db", return_value=MagicMock()),
         ):

@@ -27,7 +27,7 @@ def create_document(
     file_type: str,
     char_count: int,
     chunk_count: int,
-    chroma_collection: str,
+    vector_store: str,
 ) -> Document:
     """
     Insert a new Document record into PostgreSQL.
@@ -44,7 +44,7 @@ def create_document(
         file_type=file_type,
         char_count=char_count,
         chunk_count=chunk_count,
-        chroma_collection=chroma_collection,
+        vector_store=vector_store,
     )
     db.add(document)
     db.commit()

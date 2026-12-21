@@ -8,7 +8,7 @@ WHAT IS RAG? (Retrieval Augmented Generation)
   RAG fixes this in three steps:
 
   1. RETRIEVE  — embed the question, find the most relevant chunks
-                 from ChromaDB (your documents, not the internet)
+                 from pgvector (your documents, not the internet)
 
   2. AUGMENT   — build a prompt that includes those chunks as context,
                  so the LLM has the information it needs to answer
@@ -30,15 +30,11 @@ import logging
 import time
 import uuid
 
-# from ollama import Client, ResponseError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.core.embeddings import embed_query
-from app.core.vector_store import (
-    get_lancedb_table,
-    search_similar_chunks,
-)
+from app.core.vector_store import search_similar_chunks
 from app.db import crud
 from app.schemas.schemas import QueryResponse, SourceChunk
 
@@ -61,7 +57,7 @@ def build_rag_prompt(question: str, context_chunks: list[dict]) -> str:
 
     Args:
         question:       The user's original question.
-        context_chunks: Retrieved chunks from ChromaDB.
+        context_chunks: Retrieved chunks from the vector store.
 
     Returns:
         A formatted prompt string ready to send to the LLM.
@@ -77,7 +73,7 @@ def build_rag_prompt(question: str, context_chunks: list[dict]) -> str:
     context_text = "\n\n".join(context_parts)
 
     # The system-style instruction is baked into the user prompt here
-    # because some Ollama models respond better to single-turn prompts
+    # to keep the request a simple single-turn prompt
     prompt = f"""You are a helpful document assistant. Answer the user's question 
     using ONLY the context provided below. Do not use outside knowledge.
 
@@ -109,9 +105,9 @@ def run_rag_pipeline(
 
     Pipeline steps:
       1. Embed the question
-      2. Search ChromaDB for similar chunks
+      2. Search pgvector for similar chunks
       3. Build a prompt with the retrieved context
-      4. Send to Ollama LLM and get an answer
+      4. Send to the Groq-hosted LLM and get an answer
       5. Log the query to PostgreSQL
       6. Return a structured response with sources
 
@@ -125,7 +121,7 @@ def run_rag_pipeline(
         QueryResponse with answer, sources, and metadata.
 
     Raises:
-        RuntimeError: If Ollama is unreachable or the model is not available.
+        RuntimeError: If the Groq API call fails.
         ValueError:   If no chunks are found (empty vector store).
     """
     settings = get_settings()
@@ -138,10 +134,9 @@ def run_rag_pipeline(
     query_vector = embed_query(question)
 
     # ── STEP 2: RETRIEVE RELEVANT CHUNKS ─────────────────────────────────────
-    # Ask ChromaDB: "which stored chunks are most similar to this question?"
-    table = get_lancedb_table()
+    # Ask pgvector: "which stored chunks are most similar to this question?"
     retrieved_chunks = search_similar_chunks(
-        table,
+        db,
         query_embedding=query_vector,
         top_k=top_k,
         document_id=document_id,
@@ -155,15 +150,15 @@ def run_rag_pipeline(
             "Make sure documents have been ingested before querying."
         )
 
-    logger.info(f"Retrieved {len(retrieved_chunks)} chunks from ChromaDB")
+    logger.info(f"Retrieved {len(retrieved_chunks)} chunks from pgvector")
 
     # ── STEP 3: BUILD THE AUGMENTED PROMPT ───────────────────────────────────
     # Inject the retrieved chunks into the prompt as context
     prompt = build_rag_prompt(question, retrieved_chunks)
 
     # ── STEP 4: GENERATE AN ANSWER VIA GROQ ──────────────────────────
-    # Groq hosts llama3 models in the cloud — same model family as Ollama
-    # but responses arrive in 1-2 seconds instead of 10-15 seconds.
+    # Groq serves open-weight models on custom LPU hardware, so answers
+    # typically arrive in 1-2 seconds.
     try:
         from groq import Groq
         groq_client = Groq(api_key=settings.groq_api_key)

@@ -6,8 +6,9 @@ SQLAlchemy reads these at startup and Alembic uses them to
 generate migration files — so the database schema always
 stays in sync with what the code expects.
 
-Two tables:
+Three tables:
   - Document       : metadata about every file we ingest
+  - DocumentChunk  : text chunks + their embeddings (pgvector)
   - QueryHistory   : a log of every question asked + the answer given
 """
 
@@ -21,8 +22,10 @@ from sqlalchemy import (
     Float,
     DateTime,
     ForeignKey,
+    Index,
     func,
 )
+from pgvector.sqlalchemy import Vector
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -44,11 +47,8 @@ class Document(Base):
 
     When a user uploads a file (text or PDF), we:
       1. Store the file's metadata here in PostgreSQL
-      2. Split the text into chunks and store the vectors in ChromaDB
-
-    The `chroma_collection` field links this record to its vectors —
-    so if we ever need to delete a document, we know which ChromaDB
-    collection to clean up.
+      2. Split the text into chunks and store their vectors in
+         document_chunks (pgvector), linked back here by document_id
     """
 
     __tablename__ = "documents"
@@ -76,10 +76,9 @@ class Document(Base):
     # Stored so we can show "ingested 12 chunks" in the API response.
     chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
-    # The ChromaDB collection where this document's vectors live.
-    # Currently always the same collection, but storing it here makes
-    # it easy to support per-user or per-project collections later.
-    chroma_collection: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Where this document's vectors live (currently always "pgvector").
+    # Kept so per-user or per-project vector stores can be added later.
+    vector_store: Mapped[str] = mapped_column(String(255), nullable=False)
 
     # Timestamp set automatically by the database when the row is created.
     # We use func.now() so the DB sets it — not the application — which
@@ -98,8 +97,60 @@ class Document(Base):
         cascade="all, delete-orphan",  # deleting a document deletes its query history too
     )
 
+    # One document has many embedded chunks. passive_deletes lets the
+    # database's ON DELETE CASCADE remove them without loading them first.
+    chunks: Mapped[list["DocumentChunk"]] = relationship(
+        "DocumentChunk",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
     def __repr__(self) -> str:
         return f"<Document id={self.id!r} filename={self.filename!r} chunks={self.chunk_count}>"
+
+
+EMBEDDING_DIMENSION = 384  # BAAI/bge-small-en-v1.5 — see app/core/embeddings.py
+
+
+class DocumentChunk(Base):
+    """
+    One chunk of a document's text, plus its embedding vector.
+
+    This is the vector store: retrieval is an ORDER BY on cosine distance
+    between `embedding` and the question's embedding, served by an HNSW index.
+    """
+
+    __tablename__ = "document_chunks"
+
+    # "<document_id>::chunk_<index>" — readable and unique
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+
+    document_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSION), nullable=False)
+
+    document: Mapped["Document"] = relationship("Document", back_populates="chunks")
+
+    __table_args__ = (
+        Index(
+            "ix_document_chunks_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return f"<DocumentChunk id={self.id!r}>"
 
 
 class QueryHistory(Base):
@@ -134,7 +185,7 @@ class QueryHistory(Base):
         nullable=True,
     )
 
-    # How many ChromaDB chunks were retrieved and sent to the LLM.
+    # How many chunks were retrieved and sent to the LLM.
     # Useful for debugging — if chunks_retrieved is 0, the answer is a hallucination.
     chunks_retrieved: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 

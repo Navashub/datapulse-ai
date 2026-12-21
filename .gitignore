@@ -1,7 +1,10 @@
 .env
-.venv 
-venv 
+.venv
+venv
+myvenv
 documents/*
 !documents/.gitkeep
 __pycache__
-myvenv
+.pytest_cache
+chroma_db/
+lancedb_data/

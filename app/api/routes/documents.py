@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session
 
 from app.db.crud import get_all_documents, get_document_by_id, delete_document
 from app.db.database import get_db
-from app.core.vector_store import get_lancedb_table, delete_document_chunks
 from app.schemas.schemas import DocumentListResponse, DocumentResponse
 
 logger = logging.getLogger(__name__)
@@ -92,7 +91,7 @@ async def get_document(
     "/documents/{document_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete a document",
-    description="Removes a document from both PostgreSQL and ChromaDB.",
+    description="Removes a document, its vector chunks and its query history.",
 )
 async def remove_document(
     document_id: str,
@@ -101,15 +100,13 @@ async def remove_document(
     """
     Delete a document and ALL its associated data.
 
-    This removes:
-      - The Document row from PostgreSQL
-      - All QueryHistory rows linked to this document (cascade delete)
-      - All vector chunks from ChromaDB
+    This removes, in one transaction:
+      - The Document row
+      - All its DocumentChunk rows (vectors) — ON DELETE CASCADE
+      - All QueryHistory rows linked to this document (ORM cascade)
 
-    This two-phase delete (ChromaDB first, then PostgreSQL) is
-    intentional — if ChromaDB deletion fails, we still have the
-    PostgreSQL record and can retry. If we deleted PostgreSQL first
-    and ChromaDB failed, we'd have orphaned vectors with no metadata.
+    Because vectors and metadata share one PostgreSQL database, there is
+    no window where one is deleted and the other is orphaned.
 
     Args:
         document_id: UUID of the document to delete.
@@ -117,9 +114,7 @@ async def remove_document(
 
     Raises:
         404: No document found with that ID.
-        500: ChromaDB deletion failed.
     """
-    # Confirm document exists before attempting deletion
     document = get_document_by_id(db, document_id)
     if not document:
         raise HTTPException(
@@ -127,18 +122,6 @@ async def remove_document(
             detail=f"No document found with id '{document_id}'",
         )
 
-    # Phase 1 — delete vectors from ChromaDB
-    try:
-        table = get_lancedb_table()
-        delete_document_chunks(table, document_id)
-    except Exception as e:
-        logger.error(f"ChromaDB deletion failed for {document_id}: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete document vectors: {e}",
-        )
-
-    # Phase 2 — delete metadata from PostgreSQL
     delete_document(db, document_id)
 
     logger.info(f"Document fully deleted: {document_id}")
