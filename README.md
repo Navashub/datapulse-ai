@@ -11,7 +11,7 @@ An AI-powered document intelligence API. Upload any document, ask questions in p
 - Ingests `.txt`, `.md`, and `.pdf` documents
 - Extracts and splits text into overlapping chunks
 - Converts chunks into embeddings using FastEmbed (BAAI/bge-small-en-v1.5)
-- Stores vectors in PostgreSQL with **pgvector** (HNSW index, cosine distance), next to document metadata and query history
+- Stores vectors in PostgreSQL with **pgvector** (cosine distance), next to document metadata and query history
 - Uses document-type-aware chunking (Markdown headings, PDF pages, plain-text paragraphs)
 - Answers questions using a RAG (Retrieval-Augmented Generation) pipeline powered by Groq
 - Returns the answer plus the exact source chunks used - no black-box responses
@@ -51,7 +51,7 @@ User Question
 | API framework | FastAPI |
 | Embeddings | FastEmbed - `BAAI/bge-small-en-v1.5` (384 dims, ONNX runtime) |
 | LLM / Generation | Groq API - `openai/gpt-oss-120b` |
-| Vector database | pgvector in PostgreSQL (HNSW, cosine) |
+| Vector database | pgvector in PostgreSQL (cosine) |
 | Relational database | PostgreSQL via NeonDB |
 | ORM + migrations | SQLAlchemy + Alembic |
 | PDF parsing | pypdf |
@@ -171,13 +171,13 @@ DataPulse AI is ready. API docs at /docs
 | Endpoint | Method | Description |
 |---|---|---|
 | `/api/v1/health` | GET | Service health check |
-| `/api/v1/ingest` | POST | Upload a document; returns `202` with a background job |
-| `/api/v1/ingest/{job_id}` | GET | Poll an upload's status and progress |
-| `/api/v1/query` | POST | Ask a question against ingested documents |
+| `/api/v1/ingest` | POST | Upload a document; returns `202` with a background job (needs `X-Client-Id`) |
+| `/api/v1/ingest/{job_id}` | GET | Poll your upload's status and progress (needs `X-Client-Id`) |
+| `/api/v1/query` | POST | Ask a question against your documents and the samples |
 | `/api/v1/query/stream` | POST | Same question, answer streamed token by token (Server-Sent Events) |
-| `/api/v1/documents` | GET | List all ingested documents |
+| `/api/v1/documents` | GET | List your documents and the samples |
 | `/api/v1/documents/{document_id}` | GET | Get a single document's metadata |
-| `/api/v1/documents/{document_id}` | DELETE | Delete a document and its vectors |
+| `/api/v1/documents/{document_id}` | DELETE | Delete one of your documents and its vectors (needs `X-Client-Id`) |
 | `/api/v1/queries` | GET | Your recent questions, answers and sources (needs `X-Client-Id`) |
 | `/api/v1/queries/{query_id}` | GET | One of your past questions |
 | `/api/v1/queries` | DELETE | Forget your history |
@@ -187,12 +187,30 @@ DataPulse AI is ready. API docs at /docs
 
 ## Usage Examples
 
+### Your own library
+
+There are no accounts, so each visitor is identified by a random id sent as `X-Client-Id` (8-64 letters, digits, `-` or `_`). The web app creates one per browser. Everything you upload or ask belongs to that id:
+
+- Lists, questions and analytics only ever use **your documents and the shared samples**.
+- Someone else's document gives a `404`, the same as one that doesn't exist.
+- **Samples** are visible to everyone and can't be deleted through the API (`403`).
+
+The id works like a password: anyone who has it can open that library, and it can't be recovered if it is lost. Real accounts would replace it with a signed-in user's id.
+
+The examples below use one id throughout:
+
+```bash
+ID=$(uuidgen)
+```
+
+To turn a document into a sample, or remove one, use SQL: `UPDATE documents SET is_sample = true WHERE id = '...'`.
+
 ### Upload a document
 
 Uploads are processed in the background. `POST /ingest` validates the file and returns `202 Accepted` with a job straight away:
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/ingest \
+curl -X POST http://localhost:8000/api/v1/ingest -H "X-Client-Id: $ID" \
   -F "file=@your_document.txt"
 ```
 
@@ -213,7 +231,7 @@ curl -X POST http://localhost:8000/api/v1/ingest \
 Poll the job until `status` is `done` (then `document_id` is set) or `failed` (then `error` says why):
 
 ```bash
-curl http://localhost:8000/api/v1/ingest/<JOB_ID>
+curl http://localhost:8000/api/v1/ingest/<JOB_ID> -H "X-Client-Id: $ID"
 ```
 
 While it runs, `stage` moves through `extracting → chunking → embedding → storing`, and `chunks_done / chunks_total` tracks embedding, the slowest step. The document and its chunks are written in one transaction at the end, so a failed upload never leaves a half-ingested document. If the server restarts mid-job, the job is reported as failed after 5 minutes without progress.
@@ -221,7 +239,7 @@ While it runs, `stage` moves through `extracting → chunking → embedding → 
 ### Ask a question
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/query \
+curl -X POST http://localhost:8000/api/v1/query -H "X-Client-Id: $ID" \
   -H "Content-Type: application/json" \
   -d '{"question": "What are the main topics in this document?"}'
 ```
@@ -251,10 +269,10 @@ Response:
 
 ### Query specific documents
 
-Pass `document_ids` to search only those documents. Leave it out to search everything.
+Pass `document_ids` to search only those documents. Leave it out to search all your documents and the samples. IDs you can't see are ignored.
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/query \
+curl -X POST http://localhost:8000/api/v1/query -H "X-Client-Id: $ID" \
   -H "Content-Type: application/json" \
   -d '{"question": "Compare what these say about data privacy", "document_ids": ["<ID_1>", "<ID_2>"]}'
 ```
@@ -266,7 +284,7 @@ Each source in the response includes a `score`, the cosine similarity between th
 `POST /api/v1/query/stream` takes the same body and returns `text/event-stream`. The first event carries the sources, then one event per token, then a final event with the metadata:
 
 ```bash
-curl -N -X POST http://localhost:8000/api/v1/query/stream \
+curl -N -X POST http://localhost:8000/api/v1/query/stream -H "X-Client-Id: $ID" \
   -H "Content-Type: application/json" \
   -d '{"question": "What is the leave policy?"}'
 ```
@@ -283,10 +301,9 @@ If nothing relevant is found you get a normal `404` before the stream opens. If 
 
 ### Your question history
 
-There are no accounts yet, so history is scoped by an anonymous id. The web app creates a random one per browser and sends it as `X-Client-Id` with every question. `GET /queries` only returns questions asked with the same id, and another id gets a `404` for them. When authentication arrives, a signed-in user's id takes over this role.
+History belongs to the same id. `GET /queries` only returns questions asked with it, and another id gets a `404` for them.
 
 ```bash
-ID=$(uuidgen)
 curl -X POST http://localhost:8000/api/v1/query -H "X-Client-Id: $ID" \
   -H "Content-Type: application/json" -d '{"question": "What is the leave policy?"}'
 curl http://localhost:8000/api/v1/queries -H "X-Client-Id: $ID"     # your history
@@ -390,6 +407,10 @@ Vector search matches meaning, which handles paraphrases well, but it can miss e
 
 Fusion uses Reciprocal Rank Fusion (`score = Σ 1/(60 + rank)`). It looks only at positions, because cosine distances and full-text ranks are on unrelated scales. A GIN index on `to_tsvector('english', text)` keeps keyword search fast as the library grows. Only letters and digits from the question reach the `tsquery`, so user input can't inject query operators.
 
+### Why is vector search exact?
+
+Each question searches one visitor's documents plus the samples. An HNSW index finds the nearest ~40 chunks across *everyone's* documents and only then filters by owner, so a small library next to a large one can come back empty. Searching the allowed documents exactly avoids that, and one library is small enough for it to stay fast.
+
 ### Why rerank?
 
 Vector search embeds the question and each chunk *separately* and compares the vectors. It's fast enough to scan everything, but it measures "similar topic", not "answers the question". In a legal PDF, a table-of-contents line like `63. Transfer of shares.` sits right next to any question about shares, even though it answers nothing.
@@ -414,7 +435,15 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Expected: 72 tests, all passing. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so tests run without any live services.
+Expected: 74 passed, 10 skipped. External dependencies (Groq, FastEmbed, PostgreSQL) are mocked so these run without any live services.
+
+The 10 skipped tests check on a real database that visitors can't reach each other's documents. Run them whenever you change how documents are read, against a **local** PostgreSQL server with pgvector:
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres@localhost:5432/postgres python -m pytest tests/ -v
+```
+
+They create a temporary database and drop it afterwards.
 
 ---
 
@@ -450,7 +479,7 @@ The API runs on [FastAPI Cloud](https://fastapicloud.com). The free Hobby plan i
 ```bash
 pip install "fastapi[standard]"
 fastapi login
-python -m alembic upgrade head      # apply migrations to your database
+python -m alembic upgrade head      # apply migrations first: new code expects the new columns
 fastapi deploy                      # finds app/main.py, installs requirements.txt
 ```
 

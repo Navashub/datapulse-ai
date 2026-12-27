@@ -17,6 +17,7 @@ import logging
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
+from app.api.deps import required_client_id
 from app.core.ingestion import job_progress, mark_if_stale, run_ingest_job
 from app.db.crud import create_ingest_job, get_ingest_job
 from app.db.database import get_db
@@ -62,9 +63,12 @@ async def ingest_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="A .txt, .md or .pdf file"),
     db: Session = Depends(get_db),
+    client_id: str = Depends(required_client_id),
 ) -> IngestJobResponse:
     """
     Validate an upload and queue it for background processing.
+
+    The client id is required: it decides who can see the document.
 
     Raises:
         400: Unsupported file type or empty file.
@@ -90,7 +94,7 @@ async def ingest_document(
             detail="File too large. Maximum size is 10 MB.",
         )
 
-    job = create_ingest_job(db, filename=filename, file_type=file_type)
+    job = create_ingest_job(db, filename=filename, file_type=file_type, client_id=client_id)
     # Runs after the response is sent, in a worker thread (run_ingest_job is sync)
     background_tasks.add_task(run_ingest_job, job.id, content, filename, file_type)
     logger.info(f"Ingest job {job.id} queued for {filename}")
@@ -103,8 +107,12 @@ async def ingest_document(
     summary="Get upload status",
     description="Poll this until status is 'done' (document_id is set) or 'failed' (error explains why).",
 )
-async def get_ingest_status(job_id: str, db: Session = Depends(get_db)) -> IngestJobResponse:
-    job = get_ingest_job(db, job_id)
+async def get_ingest_status(
+    job_id: str,
+    db: Session = Depends(get_db),
+    client_id: str = Depends(required_client_id),
+) -> IngestJobResponse:
+    job = get_ingest_job(db, job_id, client_id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No upload job with id '{job_id}'")
     return to_response(mark_if_stale(db, job))

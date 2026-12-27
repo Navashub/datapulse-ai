@@ -59,7 +59,7 @@ async def query_documents(
         QueryResponse with answer, sources, and performance metadata.
 
     Raises:
-        404: No relevant content found (empty vector store or unknown document IDs).
+        404: No relevant content found (no documents, or none of the IDs are visible to this client).
         500: LLM call failed or pipeline failure.
     """
     logger.info(
@@ -142,7 +142,7 @@ def query_documents_stream(
 
     try:
         retrieved_chunks, reranked = retrieve_context(
-            request.question, db, request.scope(), request.top_k
+            request.question, db, request.scope(), request.top_k, client_id
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))

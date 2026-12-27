@@ -65,6 +65,7 @@ class DocumentResponse(BaseModel):
     chunk_count: int
     vector_store: str
     created_at: datetime
+    is_sample: bool = Field(False, description="Shared with everyone and read-only")
 
     model_config = {"from_attributes": True}
 
