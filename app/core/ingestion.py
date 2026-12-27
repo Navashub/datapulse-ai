@@ -131,6 +131,7 @@ def _process(db: Session, job: IngestJob, content: bytes, filename: str, file_ty
         char_count=len(text),
         chunk_count=len(chunks),
         vector_store="pgvector",
+        client_id=job.client_id,
     )
 
     _update(db, job, status="done", stage=None, document_id=document_id, completed_at=_now())

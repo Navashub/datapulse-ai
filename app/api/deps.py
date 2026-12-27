@@ -1,14 +1,15 @@
 """
 deps.py — Shared request dependencies.
 
-CLIENT ID (anonymous history scope):
+CLIENT ID (anonymous library and history):
   Until accounts exist, the browser creates a random id once, keeps it in
-  localStorage, and sends it as `X-Client-Id` with every request. Queries
-  are logged with it, and GET /queries returns only that client's rows.
+  localStorage, and sends it as `X-Client-Id` with every request. Uploads
+  and queries are stored with it, and only that client can read them back.
 
-  It's a scope, not a secret-proof identity: it keeps one visitor's
-  questions out of another's history list. Real per-user ownership comes
-  with authentication, where a signed-in user's id replaces this.
+  The id works like a password: whoever has it can open that library, so
+  never log it or return it in a response. It can't be recovered either; a
+  visitor who clears their browser data loses access. Real accounts would
+  replace it with a signed-in user's id.
 """
 
 from typing import Annotated
@@ -27,10 +28,10 @@ ClientIdHeader = Header(
 
 
 def optional_client_id(x_client_id: Annotated[str | None, ClientIdHeader] = None) -> str | None:
-    """Client id when sent; questions without one are logged but appear in no history."""
+    """Client id when sent. Without one, only the sample documents are visible."""
     return x_client_id
 
 
 def required_client_id(x_client_id: Annotated[str, ClientIdHeader]) -> str:
-    """History endpoints need to know whose history to return."""
+    """For uploads, deletes and history, which always belong to someone."""
     return x_client_id

@@ -33,6 +33,9 @@ from app.main import app
 # Requests go directly through the ASGI interface.
 client = TestClient(app)
 
+# A visitor's anonymous id, as the web app sends it
+CLIENT = {"X-Client-Id": "0f8e6c2a-5d1b-4c3e-9a7f-2b6d4e8c1a90"}
+
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -132,6 +135,7 @@ class TestIngestValidation:
         response = client.post(
             "/api/v1/ingest",
             files={"file": ("data.csv", fake_csv, "text/csv")},
+            headers=CLIENT,
         )
         assert response.status_code == 400
         assert "Unsupported file type" in response.json()["detail"]
@@ -145,6 +149,7 @@ class TestIngestValidation:
         response = client.post(
             "/api/v1/ingest",
             files={"file": ("empty.txt", empty_file, "text/plain")},
+            headers=CLIENT,
         )
         assert response.status_code == 400
 
@@ -153,7 +158,7 @@ class TestIngestValidation:
         POST /ingest with no file should return 422 Unprocessable Entity.
         FastAPI/Pydantic handles this automatically.
         """
-        response = client.post("/api/v1/ingest")
+        response = client.post("/api/v1/ingest", headers=CLIENT)
         assert response.status_code == 422
 
 
@@ -197,6 +202,7 @@ class TestIngestJobs:
             response = client.post(
                 "/api/v1/ingest",
                 files={"file": (filename, io.BytesIO(content), content_type)},
+                headers=CLIENT,
             )
 
         assert response.status_code == 202
@@ -213,23 +219,34 @@ class TestIngestJobs:
             patch("app.api.routes.ingest.create_ingest_job", return_value=job) as create,
             patch("app.api.routes.ingest.run_ingest_job"),
         ):
-            client.post("/api/v1/ingest", files={"file": ("NOTES.MD", io.BytesIO(b"# Hi"), "text/markdown")})
+            client.post("/api/v1/ingest", files={"file": ("NOTES.MD", io.BytesIO(b"# Hi"), "text/markdown")}, headers=CLIENT)
         assert create.call_args.kwargs["file_type"] == "markdown"
+        assert create.call_args.kwargs["client_id"] == CLIENT["X-Client-Id"]
 
     def test_upload_rejects_oversized_file(self):
         big = io.BytesIO(b"x" * (10 * 1024 * 1024 + 1))
-        response = client.post("/api/v1/ingest", files={"file": ("big.txt", big, "text/plain")})
+        response = client.post("/api/v1/ingest", files={"file": ("big.txt", big, "text/plain")}, headers=CLIENT)
         assert response.status_code == 413
+
+    def test_upload_needs_an_owner(self):
+        """Without an id nobody could ever see the document, so it is refused."""
+        with patch("app.api.routes.ingest.create_ingest_job") as create:
+            for headers in ({}, {"X-Client-Id": "short"}, {"X-Client-Id": "' OR 1=1 --"}):
+                response = client.post(
+                    "/api/v1/ingest", files={"file": ("a.txt", io.BytesIO(b"hi"), "text/plain")}, headers=headers
+                )
+                assert response.status_code == 422
+        create.assert_not_called()
 
     def test_status_unknown_job_returns_404(self):
         with patch("app.api.routes.ingest.get_ingest_job", return_value=None):
-            response = client.get("/api/v1/ingest/does-not-exist")
+            response = client.get("/api/v1/ingest/does-not-exist", headers=CLIENT)
         assert response.status_code == 404
 
     def test_status_reports_embedding_progress(self):
         job = make_job(status="processing", stage="embedding", chunks_total=100, chunks_done=50)
         with patch("app.api.routes.ingest.get_ingest_job", return_value=job):
-            data = client.get(f"/api/v1/ingest/{job.id}").json()
+            data = client.get(f"/api/v1/ingest/{job.id}", headers=CLIENT).json()
         assert data["stage"] == "embedding"
         assert data["chunks_done"] == 50
         assert 0.5 < data["progress"] < 0.6
@@ -262,7 +279,7 @@ class TestIngestionRunner:
 
     def test_successful_run_marks_job_done(self):
         from app.core import ingestion
-        job = make_job()
+        job = make_job(client_id="owner-of-the-upload")
         db = MagicMock()
         db.get.return_value = job
 
@@ -281,6 +298,7 @@ class TestIngestionRunner:
         assert job.chunks_total == 3
         assert store.call_args.kwargs["document_id"] == job.document_id
         assert create_doc.call_args.kwargs["chunk_count"] == 3
+        assert create_doc.call_args.kwargs["client_id"] == "owner-of-the-upload"
         db.close.assert_called_once()
 
     def test_unreadable_file_marks_job_failed_with_reason(self):
@@ -488,6 +506,13 @@ class TestQueryStream:
         assert response.status_code == 422
 
 
+def _db_with_documents(*ids: str) -> MagicMock:
+    """A session whose visible-documents query returns these ids."""
+    db = MagicMock()
+    db.scalars.return_value = list(ids)
+    return db
+
+
 def _candidates(n: int) -> list[dict]:
     return [
         {"chunk_index": i, "text": f"chunk {i}", "document_id": "d", "filename": "f.txt", "distance": 0.1 + i / 100}
@@ -531,7 +556,7 @@ class TestReranking:
              patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)) as search, \
              patch.object(rag_pipeline, "search_keyword_chunks", return_value=[]), \
              patch.object(rag_pipeline, "rerank_chunks", side_effect=lambda q, c, k: (c[:k], True)) as rerank:
-            result = rag_pipeline.retrieve_context("q", MagicMock(), None, 4)
+            result = rag_pipeline.retrieve_context("q", _db_with_documents("d"), None, 4)
         assert search.call_args.kwargs["top_k"] == 12
         assert rerank.call_args.args[2] == 4
         assert len(result.chunks) == 4 and result.reranked is True
@@ -544,7 +569,7 @@ class TestReranking:
              patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(4)) as search, \
              patch.object(rag_pipeline, "search_keyword_chunks", return_value=[]), \
              patch.object(rag_pipeline, "rerank_chunks") as rerank:
-            result = rag_pipeline.retrieve_context("q", MagicMock(), None, 4)
+            result = rag_pipeline.retrieve_context("q", _db_with_documents("d"), None, 4)
         assert search.call_args.kwargs["top_k"] == 4
         rerank.assert_not_called()
         assert result.reranked is False
@@ -735,9 +760,6 @@ class TestDocumentsEndpoint:
 
 # ── History & analytics ───────────────────────────────────────────────────────
 
-CLIENT = {"X-Client-Id": "0f8e6c2a-5d1b-4c3e-9a7f-2b6d4e8c1a90"}
-
-
 def _history_row(**overrides):
     from datetime import datetime, timezone
     row = MagicMock()
@@ -896,7 +918,7 @@ class TestHybridSearch:
              patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)), \
              patch.object(rag_pipeline, "search_keyword_chunks", return_value=[handbook]) as kw, \
              patch.object(rag_pipeline, "rerank_chunks", side_effect=lambda q, c, k: (c[:k], True)) as rerank:
-            rag_pipeline.retrieve_context("How much annual leave?", MagicMock(), ["hb", "d"], 4)
+            rag_pipeline.retrieve_context("How much annual leave?", _db_with_documents("hb", "d"), ["hb", "d"], 4)
         candidates = rerank.call_args.args[1]
         assert handbook in candidates and len(candidates) == 13
         assert kw.call_args.kwargs["document_ids"] == ["hb", "d"]
@@ -904,7 +926,7 @@ class TestHybridSearch:
 
     def test_keyword_failure_falls_back_to_vector(self):
         from app.core import rag_pipeline
-        db = MagicMock()
+        db = _db_with_documents("d")
         with patch.object(rag_pipeline, "embed_query", return_value=[0.0] * 384), \
              patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)), \
              patch.object(rag_pipeline, "search_keyword_chunks", side_effect=RuntimeError("fts broke")), \
@@ -922,6 +944,14 @@ class TestHybridSearch:
              patch.object(rag_pipeline, "search_similar_chunks", return_value=_candidates(12)), \
              patch.object(rag_pipeline, "search_keyword_chunks") as kw, \
              patch.object(rag_pipeline, "rerank_chunks", side_effect=lambda q, c, k: (c[:k], True)):
-            rag_pipeline.retrieve_context("q", MagicMock(), None, 4)
+            rag_pipeline.retrieve_context("q", _db_with_documents("d"), None, 4)
         kw.assert_not_called()
 
+    def test_nothing_is_searched_when_no_document_is_visible(self):
+        from app.core import rag_pipeline
+        with patch.object(rag_pipeline, "search_similar_chunks") as vector, \
+             patch.object(rag_pipeline, "search_keyword_chunks") as keyword, \
+             pytest.raises(ValueError, match="No relevant content"):
+            rag_pipeline.retrieve_context("q", _db_with_documents(), ["someone-elses"], 4, "visitor-1234")
+        vector.assert_not_called()
+        keyword.assert_not_called()

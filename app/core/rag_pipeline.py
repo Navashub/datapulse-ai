@@ -115,12 +115,14 @@ def retrieve_context(
     db: Session,
     document_ids: list[str] | None = None,
     top_k: int | None = None,
+    client_id: str | None = None,
 ) -> Retrieved:
     """
     Steps 1-2 of RAG: embed the question, fetch candidates, rerank them.
 
     Shared by the blocking and the streaming pipelines, so both answer
-    from exactly the same context.
+    from exactly the same context, and this is the one place that decides
+    which documents a question may search: the client's own and the samples.
 
     Candidates come from two searches, fused by rank (hybrid search):
       - pgvector: the rerank_top_n nearest chunks by meaning
@@ -128,11 +130,15 @@ def retrieve_context(
     The cross-encoder then keeps the best top_k of the combined set.
 
     Raises:
-        ValueError: If no chunks are found (empty store or unknown document IDs).
+        ValueError: If no chunks are found (empty store, or no document IDs this client can see).
     """
     settings = get_settings()
     top_k = top_k or settings.rag_top_k
     n_candidates = max(top_k, settings.rerank_top_n) if settings.enable_reranking else top_k
+
+    allowed_ids = crud.visible_document_ids(db, client_id, document_ids)
+    if not allowed_ids:
+        raise ValueError("No relevant content found. Make sure documents have been ingested before querying.")
 
     # Turn the question into a vector so we can compare it to stored chunk vectors
     logger.info(f"RAG pipeline started | question='{question[:60]}...'")
@@ -143,7 +149,7 @@ def retrieve_context(
         db,
         query_embedding=query_vector,
         top_k=n_candidates,
-        document_ids=document_ids,
+        document_ids=allowed_ids,
     )
 
     if settings.enable_hybrid_search:
@@ -153,7 +159,7 @@ def retrieve_context(
                 question=question,
                 query_embedding=query_vector,
                 top_k=settings.keyword_top_n,
-                document_ids=document_ids,
+                document_ids=allowed_ids,
             )
         except Exception as e:
             # Keyword search is an addition: never fail a question because of it
@@ -254,7 +260,7 @@ def run_rag_pipeline(
     start_time = time.perf_counter()  # High-precision timer for latency tracking
 
     # ── STEPS 1-2: EMBED + RETRIEVE ──────────────────────────────────────────
-    retrieved_chunks, reranked = retrieve_context(question, db, document_ids, top_k)
+    retrieved_chunks, reranked = retrieve_context(question, db, document_ids, top_k, client_id)
 
     # ── STEP 3: BUILD THE AUGMENTED PROMPT ───────────────────────────────────
     prompt = build_rag_prompt(question, retrieved_chunks)

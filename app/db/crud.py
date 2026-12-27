@@ -12,7 +12,7 @@ import logging
 from sqlalchemy.orm import Session
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import Integer, cast, delete, desc, func, select, text
+from sqlalchemy import Integer, bindparam, cast, delete, desc, func, or_, select, text
 
 from app.db.models import Document, DocumentChunk, IngestJob, QueryHistory
 
@@ -20,6 +20,18 @@ logger = logging.getLogger(__name__)
 
 
 # ── Document Operations ───────────────────────────────────────────────────────
+
+def _visible_to(client_id: str | None):
+    """
+    The one rule for who can see a document: samples, plus your own uploads.
+
+    Every read of documents goes through this. Without a client id only
+    samples match, never rows whose owner is NULL.
+    """
+    if client_id is None:
+        return Document.is_sample.is_(True)
+    return or_(Document.is_sample.is_(True), Document.client_id == client_id)
+
 
 def create_document(
     db: Session,
@@ -30,6 +42,7 @@ def create_document(
     char_count: int,
     chunk_count: int,
     vector_store: str,
+    client_id: str,
 ) -> Document:
     """
     Insert a new Document record into PostgreSQL.
@@ -47,6 +60,7 @@ def create_document(
         char_count=char_count,
         chunk_count=chunk_count,
         vector_store=vector_store,
+        client_id=client_id,
     )
     db.add(document)
     db.commit()
@@ -56,63 +70,72 @@ def create_document(
     return document
 
 
-def get_document_by_id(db: Session, doc_id: str) -> Document | None:
+def get_document_by_id(db: Session, doc_id: str, client_id: str | None) -> Document | None:
     """
-    Fetch a single document by its UUID.
+    Fetch a single document by its UUID, if this client may see it.
 
-    Returns None if no document exists with that ID.
-    Routes should handle the None case and return a 404.
+    Someone else's document gives None, exactly like one that doesn't exist,
+    so a 404 never reveals that an ID is real.
     """
-    return db.query(Document).filter(Document.id == doc_id).first()
+    return db.scalar(select(Document).where(Document.id == doc_id, _visible_to(client_id)))
 
 
-def get_all_documents(db: Session, limit: int = 100) -> list[Document]:
+def visible_document_ids(
+    db: Session, client_id: str | None, requested: list[str] | None = None
+) -> list[str]:
     """
-    Return all documents, ordered newest first.
+    IDs a question may search: the requested ones this client can see, or
+    everything they can see when none are requested.
+    """
+    stmt = select(Document.id).where(_visible_to(client_id))
+    if requested is not None:
+        stmt = stmt.where(Document.id.in_(requested))
+    return list(db.scalars(stmt))
+
+
+def get_all_documents(db: Session, client_id: str | None, limit: int = 100) -> list[Document]:
+    """
+    Return this client's documents and the samples, ordered newest first.
 
     limit=100 is a safety cap — without it, a large database would
     return thousands of rows and potentially crash the API response.
     """
     return (
         db.query(Document)
+        .filter(_visible_to(client_id))
         .order_by(desc(Document.created_at))
         .limit(limit)
         .all()
     )
 
 
-def delete_document(db: Session, doc_id: str) -> bool:
+def delete_document(db: Session, document: Document) -> None:
     """
-    Delete a document record by ID.
+    Delete a document. The caller has already checked who owns it.
 
-    Returns True if deleted, False if the document was not found.
     The cascade="all, delete-orphan" on the relationship means
     related QueryHistory rows are automatically deleted too.
     """
-    document = get_document_by_id(db, doc_id)
-    if not document:
-        return False
-
+    doc_id = document.id
     db.delete(document)
     db.commit()
     logger.info(f"Document deleted: id={doc_id}")
-    return True
 
 
 # ── IngestJob Operations ──────────────────────────────────────────────────────
 
-def create_ingest_job(db: Session, *, filename: str, file_type: str) -> IngestJob:
+def create_ingest_job(db: Session, *, filename: str, file_type: str, client_id: str) -> IngestJob:
     """Record a new upload as a queued background job."""
-    job = IngestJob(filename=filename, file_type=file_type, status="queued")
+    job = IngestJob(filename=filename, file_type=file_type, status="queued", client_id=client_id)
     db.add(job)
     db.commit()
     db.refresh(job)
     return job
 
 
-def get_ingest_job(db: Session, job_id: str) -> IngestJob | None:
-    """Fetch an ingest job by ID."""
-    return db.get(IngestJob, job_id)
+def get_ingest_job(db: Session, job_id: str, client_id: str) -> IngestJob | None:
+    """Fetch an ingest job by ID, only if this client started it."""
+    return db.scalar(select(IngestJob).where(IngestJob.id == job_id, IngestJob.client_id == client_id))
 
 
 # ── QueryHistory Operations ───────────────────────────────────────────────────
@@ -219,11 +242,13 @@ def fill_daily_counts(counts: dict[date, int], today: date, days: int = 7) -> li
 NOT_FOUND_PHRASE = "could not find a clear answer"
 
 
-def get_analytics(db: Session, *, days: int = 7, top: int = 5) -> dict:
+def get_analytics(db: Session, client_id: str | None = None, *, days: int = 7, top: int = 5) -> dict:
     """
     Service-wide usage numbers, computed in Postgres.
 
     Aggregates only, no question text, so it is safe to show publicly.
+    Filenames can be private too: top_documents names only the documents
+    this client can see.
     """
     today = datetime.now(timezone.utc).date()
     since = datetime.combine(today - timedelta(days=days - 1), datetime.min.time(), tzinfo=timezone.utc)
@@ -256,13 +281,13 @@ def get_analytics(db: Session, *, days: int = 7, top: int = 5) -> dict:
             FROM query_history qh
             CROSS JOIN LATERAL jsonb_array_elements(qh.sources) AS src
             JOIN documents d ON d.id = src->>'document_id'
-            WHERE qh.sources IS NOT NULL
+            WHERE qh.sources IS NOT NULL AND d.id IN :visible
             GROUP BY d.id, d.filename
             ORDER BY citations DESC, d.filename
             LIMIT :top
             """
-        ),
-        {"top": top},
+        ).bindparams(bindparam("visible", expanding=True)),
+        {"top": top, "visible": visible_document_ids(db, client_id)},
     ).all()
 
     def _round(value, places=3):

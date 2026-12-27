@@ -25,6 +25,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Boolean,
+    false,
     func,
 )
 from pgvector.sqlalchemy import Vector
@@ -83,6 +84,14 @@ class Document(Base):
     # Kept so per-user or per-project vector stores can be added later.
     vector_store: Mapped[str] = mapped_column(String(255), nullable=False)
 
+    # The anonymous browser id (X-Client-Id) that uploaded this document.
+    # Only that visitor can see, query or delete it.
+    client_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+
+    # Samples are visible to everyone and can't be deleted through the API.
+    # A row with no owner that isn't a sample is visible to nobody.
+    is_sample: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+
     # Timestamp set automatically by the database when the row is created.
     # We use func.now() so the DB sets it — not the application — which
     # avoids timezone inconsistencies across machines.
@@ -121,7 +130,7 @@ class DocumentChunk(Base):
     One chunk of a document's text, plus its embedding vector.
 
     This is the vector store: retrieval is an ORDER BY on cosine distance
-    between `embedding` and the question's embedding, served by an HNSW index.
+    between `embedding` and the question's embedding, over the documents the visitor can see.
     """
 
     __tablename__ = "document_chunks"
@@ -170,6 +179,9 @@ class IngestJob(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     file_type: Mapped[str] = mapped_column(String(10), nullable=False)
+
+    # Who uploaded it: passed on to the document, and only they can poll the job
+    client_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # queued | processing | done | failed
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="queued", index=True)

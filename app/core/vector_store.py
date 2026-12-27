@@ -11,7 +11,7 @@ Why pgvector instead of a file-based vector store (LanceDB / ChromaDB)?
     can never exist without its vectors (or vice versa).
   - Cascading deletes: removing a document removes its chunks via
     ON DELETE CASCADE — no orphaned vectors.
-  - Fast: an HNSW index with cosine distance keeps search sub-linear.
+  - Private: a search is limited to the documents the visitor can see.
 
 HOW IT FITS IN THE RAG PIPELINE:
   Ingest:  chunk → embed → INSERT into document_chunks
@@ -83,26 +83,33 @@ def search_similar_chunks(
     db: Session,
     *,
     query_embedding: list[float],
+    document_ids: list[str],
     top_k: int = 4,
-    document_ids: list[str] | None = None,
 ) -> list[dict]:
     """
     Find the top-K chunks closest in meaning to a query vector.
 
-    This is the RETRIEVAL step in RAG. Uses pgvector's cosine distance
-    operator (<=>), served by the HNSW index on document_chunks.embedding.
+    This is the RETRIEVAL step in RAG, using pgvector's cosine distance (<=>).
+
+    The search is exact over the allowed documents. The HNSW index would pick
+    the nearest ~40 chunks across every visitor's library first and filter
+    afterwards, so a small library could come back empty. One visitor's
+    documents are few enough that scanning them all is fast.
 
     Args:
         db:              SQLAlchemy session.
         query_embedding: The embedded question vector.
         top_k:           How many chunks to return.
-        document_ids:    If set, only search chunks of these documents.
+        document_ids:    Only chunks of these documents are searched. Required, and
+                         an empty list finds nothing, so a caller can't search
+                         other people's documents by leaving it out.
 
     Returns:
         List of dicts with keys: text, document_id, filename,
         chunk_index, distance (0 = identical, 2 = opposite).
     """
-    distance = DocumentChunk.embedding.cosine_distance(query_embedding).label("distance")
+    # "+ 0" keeps the planner from using the HNSW index (see above)
+    distance = (DocumentChunk.embedding.cosine_distance(query_embedding) + 0).label("distance")
 
     stmt = select(
         DocumentChunk.text,
@@ -110,9 +117,7 @@ def search_similar_chunks(
         DocumentChunk.filename,
         DocumentChunk.chunk_index,
         distance,
-    )
-    if document_ids:
-        stmt = stmt.where(DocumentChunk.document_id.in_(document_ids))
+    ).where(DocumentChunk.document_id.in_(document_ids))
     stmt = stmt.order_by(distance).limit(top_k)
 
     chunks_out = [
@@ -128,7 +133,7 @@ def search_similar_chunks(
 
     logger.info(
         f"pgvector search returned {len(chunks_out)} chunks "
-        f"(top_k={top_k}, scoped_to={len(document_ids) if document_ids else 'all'} docs)"
+        f"(top_k={top_k}, scoped_to={len(document_ids)} docs)"
     )
     return chunks_out
 
@@ -170,8 +175,8 @@ def search_keyword_chunks(
     *,
     question: str,
     query_embedding: list[float],
+    document_ids: list[str],
     top_k: int = 6,
-    document_ids: list[str] | None = None,
 ) -> list[dict]:
     """
     Full-text search over chunk text, best matches first.
@@ -198,10 +203,8 @@ def search_keyword_chunks(
             distance,
             rank,
         )
-        .where(document.op("@@")(query))
+        .where(document.op("@@")(query), DocumentChunk.document_id.in_(document_ids))
     )
-    if document_ids:
-        stmt = stmt.where(DocumentChunk.document_id.in_(document_ids))
     stmt = stmt.order_by(rank.desc()).limit(top_k)
 
     chunks_out = [
