@@ -1,8 +1,12 @@
-# DataPulse AI 
+# DataPulse AI
 
 An AI-powered document intelligence API. Upload any document, ask questions in plain English, get answers grounded in your actual content - with source citations.
 
-**Live app:** https://datapulse-ui.netlify.app · **API docs:** https://datapulse-ai.fastapicloud.dev/docs
+**Live app:** https://datapulse-ui.netlify.app · **API docs:** https://datapulse-ai.fastapicloud.dev/docs · **Frontend code:** [datapulse-ui](https://github.com/Navashub/datapulse-ui)
+
+![The DataPulse AI app answering a question, with its sources alongside](https://raw.githubusercontent.com/Navashub/datapulse-ui/main/src/assets/app-wide.webp)
+
+*The app with sample documents and a sample answer.*
 
 ---
 
@@ -13,33 +17,38 @@ An AI-powered document intelligence API. Upload any document, ask questions in p
 - Converts chunks into embeddings using FastEmbed (BAAI/bge-small-en-v1.5)
 - Stores vectors in PostgreSQL with **pgvector** (cosine distance), next to document metadata and query history
 - Uses document-type-aware chunking (Markdown headings, PDF pages, plain-text paragraphs)
-- Answers questions using a RAG (Retrieval-Augmented Generation) pipeline powered by Groq
+- Finds passages by meaning **and** by exact words (hybrid search), then reranks them with a cross-encoder
+- Answers questions using a RAG (Retrieval-Augmented Generation) pipeline powered by Groq, streamed token by token
 - Returns the answer plus the exact source chunks used - no black-box responses
+- Gives each visitor their own document library and question history, without accounts
 
 ---
 
 ## Architecture
 
 ```
-User Question
-     │
-     ▼
- FastAPI Route ──► embed question (FastEmbed)
-                        │
-                        ▼
-              pgvector search ──► top-K relevant chunks
-                        │
-                        ▼
-                  Build prompt (question + chunks)
-                        │
-                        ▼
-                  Groq LLM (gpt-oss-120b) ──► answer
-                        │
-                        ▼
-                 Log to PostgreSQL
-                        │
-                        ▼
-              Return answer + sources
+Upload                                 Question
+  │                                       │
+  ▼                                       ▼
+POST /ingest ──► 202 + job id           POST /query or /query/stream
+  │  (background job)                     │
+  ▼                                       ▼
+extract text                            embed question (FastEmbed)
+  │                                       │
+  ▼                                       ├──► pgvector search    (meaning)
+chunk by document type                    └──► full-text search   (exact words)
+  │                                                  │
+  ▼                                                  ▼
+embed chunks (FastEmbed)                merge (Reciprocal Rank Fusion)
+  │                                                  │
+  ▼                                                  ▼
+PostgreSQL + pgvector  ◄── searched ──  rerank (cross-encoder), keep the best 4
+                                                     │
+                                                     ▼
+                                        Groq LLM ──► answer + sources
+                                                     │
+                                                     ▼
+                                        save to your history
 ```
 
 ---
@@ -50,8 +59,9 @@ User Question
 |---|---|
 | API framework | FastAPI |
 | Embeddings | FastEmbed - `BAAI/bge-small-en-v1.5` (384 dims, ONNX runtime) |
+| Reranking | FastEmbed - `Xenova/ms-marco-MiniLM-L-6-v2` cross-encoder |
 | LLM / Generation | Groq API - `openai/gpt-oss-120b` |
-| Vector database | pgvector in PostgreSQL (cosine) |
+| Search | pgvector (cosine) + PostgreSQL full-text search |
 | Relational database | PostgreSQL via NeonDB |
 | ORM + migrations | SQLAlchemy + Alembic |
 | PDF parsing | pypdf |
@@ -128,6 +138,7 @@ ENABLE_HYBRID_SEARCH=true
 KEYWORD_TOP_N=6
 CHUNK_SIZE=500
 CHUNK_OVERLAP=50
+CHUNKING_STRATEGY=auto
 ```
 
 ### 6. Create the database (local PostgreSQL only)
@@ -161,6 +172,7 @@ You should see:
   Chunking      : auto
   Debug mode    : False
 ============================================================
+  Reranking     : Xenova/ms-marco-MiniLM-L-6-v2
 DataPulse AI is ready. API docs at /docs
 ```
 
@@ -343,6 +355,7 @@ datapulse-ai/
 ├── app/
 │   ├── main.py              # FastAPI app factory, middleware, lifecycle
 │   ├── config.py            # All config via environment variables (pydantic-settings)
+│   ├── api/deps.py          # X-Client-Id: who is asking
 │   ├── api/routes/
 │   │   ├── health.py        # GET  /api/v1/health
 │   │   ├── ingest.py        # POST /api/v1/ingest
@@ -359,12 +372,13 @@ datapulse-ai/
 │   │   └── rag_pipeline.py  # Full RAG flow - retrieve → rerank → augment → generate
 │   ├── db/
 │   │   ├── database.py      # SQLAlchemy engine + session factory
-│   │   ├── models.py        # Document, DocumentChunk (vectors), QueryHistory
+│   │   ├── models.py        # Document, DocumentChunk (vectors), IngestJob, QueryHistory
 │   │   └── crud.py          # All database read/write operations
 │   └── schemas/
 │       └── schemas.py       # Pydantic request/response schemas
 ├── tests/
-│   └── test_api.py          # 72 pytest tests
+│   ├── test_api.py          # API and pipeline tests, no live services
+│   └── test_ownership.py    # Visitors can't reach each other's documents (real Postgres)
 ├── alembic/                 # Database migrations
 ├── .env.example             # Config template - copy to .env
 ├── requirements.txt         # Runtime deps (used by FastAPI Cloud)
@@ -483,6 +497,10 @@ python -m alembic upgrade head      # apply migrations first: new code expects t
 fastapi deploy                      # finds app/main.py, installs requirements.txt
 ```
 
+Merging to `main` on GitHub is not proof that the API was deployed. **Deploy the API before any frontend change that depends on it**, then check that the live API has the change. For per-visitor libraries, `X-Client-Id` must be listed under `GET /api/v1/documents` in the [live docs](https://datapulse-ai.fastapicloud.dev/docs).
+
+The `f7a4c2d9e1b6` migration marks every document already in the database as a shared sample that everyone can see. Delete anything that shouldn't be public before running it.
+
 Set the environment variables once (stored encrypted):
 
 ```bash
@@ -490,19 +508,26 @@ fastapi cloud env set --secret DATABASE_URL "postgresql://..."
 fastapi cloud env set --secret GROQ_API_KEY "gsk_..."
 ```
 
-The frontend is a static page on Netlify at https://datapulse-ui.netlify.app ([source](https://github.com/Navashub/datapulse-ui)).
+The frontend is a React app on Netlify at https://datapulse-ui.netlify.app ([source](https://github.com/Navashub/datapulse-ui)).
+
+---
+
+## Known Limits
+
+- **No accounts.** A library is tied to a random id in one browser. Lose the id and you lose the library.
+- **No rate limiting.** Anyone can call the public API, and every question uses the Groq quota.
+- **Not for confidential documents.** Passages relevant to a question are sent to Groq. Run your own copy, with your own keys, if that matters.
+- **Scanned PDFs don't work.** Text is extracted with pypdf and there is no OCR.
+- **Answers can be wrong.** Check the cited passage for anything important.
 
 ---
 
 ## Roadmap
 
-| Version | Planned |
-|---|---|
-| `v0.1.0` | Initial release - working RAG API |
-| `v0.1.1` | pgvector vector store, document-aware chunking, FastAPI Cloud deployment |
-| `v0.2.0` | Reranking step after retrieval ✅ |
-| `v0.3.0` | Async ingestion with background task queue ✅ |
-| `v0.4.0` | Query history endpoint + basic analytics ✅ |
-| `v0.5.0` | Streaming LLM responses ✅ |
-| `v0.6.0` | LangGraph adaptive retrieval (Self-RAG / CRAG pattern) |
-| `v1.0.0` | Evaluation harness (RAGAS), full test coverage, stable API |
+**Done:** pgvector storage, document-aware chunking, background ingestion, streaming answers, reranking, hybrid search, query history and analytics, per-visitor libraries.
+
+**Next:**
+
+- Accounts with JWT authentication ([#3](https://github.com/Navashub/datapulse-ai/issues/3))
+- Adaptive retrieval with LangGraph, Self-RAG pattern ([#7](https://github.com/Navashub/datapulse-ai/issues/7))
+- Evaluation harness (RAGAS) to measure answer quality
